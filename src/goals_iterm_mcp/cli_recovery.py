@@ -40,8 +40,63 @@ from typing import Any, Literal
 import uuid
 
 
-SUPPORTED_CLIS = frozenset({"claude", "codex", "cursor", "dsh", "dsh-tui", "kiro"})
+SUPPORTED_CLIS = frozenset({"agy", "claude", "codex", "cursor", "dsh", "dsh-tui", "kiro"})
 _DSH_CLIS = frozenset({"dsh", "dsh-tui"})
+_AGY_NON_CHAT_MODES = frozenset(
+    {
+        "acp",
+        "agent",
+        "agents",
+        "changelog",
+        "help",
+        "install",
+        "mcp",
+        "mic-serve",
+        "models",
+        "plugin",
+        "plugins",
+        "remote-control",
+        "update",
+    }
+)
+_AGY_NON_CHAT_FLAGS = frozenset({"--bg-updater", "-h", "--help", "-v", "--version"})
+_AGY_CONVERSATION_FLAGS = frozenset({"--conversation", "--resume", "-r"})
+_AGY_PRINT_FLAGS = frozenset({"-p", "--print", "--prompt"})
+_AGY_PROMPT_INTERACTIVE_FLAGS = frozenset({"-i", "--prompt-interactive"})
+_AGY_VALUE_FLAGS = frozenset(
+    {
+        "--add-dir",
+        "--agent",
+        "--app-data-dir",
+        "--app_data_dir",
+        "--cli_dir_name",
+        "--cli_log_file",
+        "--cloud_code_endpoint",
+        "--conversation",
+        "--effort",
+        "--gemini-dir",
+        "--gemini_dir",
+        "-i",
+        "--ide-mcp-port",
+        "--ide_mcp_port",
+        "--input-format",
+        "--json-schema",
+        "--log-file",
+        "--mode",
+        "--model",
+        "--output-format",
+        "--override_user_agent_name",
+        "-p",
+        "--print",
+        "--print-timeout",
+        "--project",
+        "--prompt",
+        "--prompt-interactive",
+        "-r",
+        "--resume",
+        "--settings",
+    }
+)
 _DSH_NON_CHAT_MODES = frozenset({"web", "sdk", "sdk-minimal", "plugin", "setup"})
 _DSH_VALUE_FLAGS = frozenset(
     {
@@ -182,6 +237,8 @@ def normalize_cli(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     name = Path(value).name.casefold()
+    if name in {"agy", "agy.exe", "antigravity-cli", "antigravity-cli.exe"}:
+        return "agy"
     if name in {"claude", "claude.exe"}:
         return "claude"
     if name in {"codex", "codex.exe", "codex-cli"}:
@@ -773,6 +830,94 @@ def _cursor_log_paths(pid: int, runner: Callable[..., bytes]) -> tuple[Path, ...
 
 
 @dataclass(frozen=True, slots=True)
+class _AgyCommandContext:
+    explicit_id: str | None = None
+    ambiguous_id: bool = False
+    non_chat_mode: bool = False
+    print_mode: bool = False
+    uses_local_storage: bool = True
+
+
+def _normalize_agy_flag(flag: str) -> str:
+    lower = flag.casefold()
+    if lower.startswith("-") and not lower.startswith("--") and len(lower) > 2:
+        return "-" + lower
+    return lower
+
+
+def _parse_agy_command_context(raw: bytes | None) -> _AgyCommandContext:
+    if not raw:
+        return _AgyCommandContext()
+    text = raw[:DEFAULT_PROCESS_ARG_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return _AgyCommandContext()
+    tokens = text.split()
+    args = tokens[1:]
+
+    explicit_ids: list[str] = []
+    non_chat_mode = False
+    print_mode = False
+    seen_prompt_flag = False
+    uses_local_storage = True
+    seen_positional = False
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            flag, sep, val = tok.partition("=")
+            lower_flag = _normalize_agy_flag(flag)
+            if lower_flag in _AGY_NON_CHAT_FLAGS:
+                non_chat_mode = True
+            elif lower_flag in _AGY_CONVERSATION_FLAGS:
+                candidate = val if sep else (args[i + 1] if i + 1 < len(args) else None)
+                if not sep and candidate is not None:
+                    i += 1
+                cid = _valid_uuid(candidate)
+                if cid is not None and cid not in explicit_ids:
+                    explicit_ids.append(cid)
+            elif lower_flag == "--remote-agent":
+                if not sep or val.casefold() not in {"false", "0"}:
+                    uses_local_storage = False
+            elif lower_flag in _AGY_PRINT_FLAGS:
+                print_mode = True
+                seen_prompt_flag = True
+                if not sep and i + 1 < len(args):
+                    i += 1
+            elif lower_flag in _AGY_PROMPT_INTERACTIVE_FLAGS:
+                seen_prompt_flag = True
+                if not sep and i + 1 < len(args):
+                    i += 1
+            elif not sep and lower_flag in _AGY_VALUE_FLAGS:
+                i += 1
+            i += 1
+            continue
+
+        if not seen_positional and not seen_prompt_flag:
+            seen_positional = True
+            if tok.casefold() in _AGY_NON_CHAT_MODES:
+                non_chat_mode = True
+        i += 1
+
+    return _AgyCommandContext(
+        explicit_id=explicit_ids[0] if len(explicit_ids) == 1 else None,
+        ambiguous_id=len(explicit_ids) > 1,
+        non_chat_mode=non_chat_mode,
+        print_mode=print_mode,
+        uses_local_storage=uses_local_storage,
+    )
+
+
+def _agy_command_context(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> _AgyCommandContext:
+    return _parse_agy_command_context(_process_command_raw(pid, runner))
+
+
+@dataclass(frozen=True, slots=True)
 class _DshCommandContext:
     mode: str | None = None
     profile: str | None = None
@@ -943,6 +1088,9 @@ def _process_command_uuid(
     if raw is None:
         return None
     normalized = normalize_cli(cli)
+    if normalized == "agy":
+        ctx = _parse_agy_command_context(raw)
+        return None if (ctx.ambiguous_id or ctx.non_chat_mode) else ctx.explicit_id
     if normalized in _DSH_CLIS:
         ctx = _parse_dsh_command_context(raw, normalized)
         return None if ctx.ambiguous_id else ctx.explicit_id
@@ -1171,8 +1319,102 @@ def _opened_uuid_paths(
     return tuple(values)
 
 
+def _is_agy_storage_root(app_dir: Path) -> bool:
+    return app_dir.name == "antigravity-cli" or ".gemini" in app_dir.parts
+
+
+def _agy_presence_uuid(path: Path) -> tuple[str, Path] | None:
+    if path.parent.name != "presence" or path.suffix != ".lock":
+        return None
+    app_dir = path.parent.parent
+    if not _is_agy_storage_root(app_dir):
+        return None
+    chat_uuid = _valid_uuid(path.stem)
+    if chat_uuid is None:
+        return None
+    return chat_uuid, app_dir
+
+
+def _agy_conversation_uuid(path: Path) -> tuple[str, Path] | None:
+    if path.parent.name != "conversations":
+        return None
+    app_dir = path.parent.parent
+    if not _is_agy_storage_root(app_dir):
+        return None
+    name = path.name
+    if name.endswith(".db-wal"):
+        stem = name[: -len(".db-wal")]
+    elif name.endswith(".db-shm"):
+        stem = name[: -len(".db-shm")]
+    elif name.endswith(".db"):
+        stem = name[: -len(".db")]
+    else:
+        return None
+    chat_uuid = _valid_uuid(stem)
+    if chat_uuid is None:
+        return None
+    return chat_uuid, app_dir
+
+
+def _agy_db_persistence(app_dir: Path, chat_uuid: str, *, db_opened: bool) -> str:
+    db_path = app_dir / "conversations" / f"{chat_uuid}.db"
+    try:
+        if db_path.is_file():
+            return "saved" if db_path.stat().st_size > 0 else "empty"
+        if app_dir.is_dir():
+            return "saved" if db_opened else "empty"
+    except OSError:
+        return "saved" if db_opened else "unknown"
+    return "saved"
+
+
+def _opened_agy_sessions(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Extract Antigravity CLI conversation UUIDs from process-opened files.
+
+    Prefers ``presence/<uuid>.lock`` (the active foreground conversation lock)
+    when held by the PID, and falls back to ``conversations/<uuid>.db`` (plus
+    SQLite ``-wal``/``-shm`` sidecars) for non-TUI modes such as ``agy -p``.
+    Never reads SQLite database contents.
+    """
+
+    presence: dict[str, Path] = {}
+    conversations: dict[str, Path] = {}
+    for candidate in _opened_paths(pid, runner):
+        found_presence = _agy_presence_uuid(candidate)
+        if found_presence is not None:
+            chat_uuid, app_dir = found_presence
+            presence.setdefault(chat_uuid, app_dir)
+            continue
+        found_conv = _agy_conversation_uuid(candidate)
+        if found_conv is not None:
+            chat_uuid, app_dir = found_conv
+            conversations.setdefault(chat_uuid, app_dir)
+
+    if presence:
+        if len(presence) > 1:
+            return (), True
+        chat_uuid, app_dir = next(iter(presence.items()))
+        persistence = _agy_db_persistence(
+            app_dir, chat_uuid, db_opened=chat_uuid in conversations
+        )
+        return ((chat_uuid, persistence),), False
+
+    if conversations:
+        if len(conversations) > 1:
+            return (), True
+        chat_uuid, app_dir = next(iter(conversations.items()))
+        persistence = _agy_db_persistence(app_dir, chat_uuid, db_opened=True)
+        return ((chat_uuid, persistence),), False
+
+    return (), False
+
+
 def _resume_spec(cli: str, chat_uuid: str) -> tuple[str, tuple[str, ...]]:
     return {
+        "agy": ("agy", ("--conversation", chat_uuid)),
         "claude": ("claude", ("--resume", chat_uuid)),
         "codex": ("codex", ("resume", chat_uuid)),
         "cursor": ("cursor-agent", ("--resume", chat_uuid)),
@@ -1213,6 +1455,53 @@ def _passive_process_chat(
     normalized = normalize_cli(cli)
     if normalized is None:
         return None, None
+    if normalized == "agy":
+        ctx = _agy_command_context(pid, runner)
+        if ctx.non_chat_mode:
+            return None, "CLI_IDENTITY_MISSING"
+        if ctx.ambiguous_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        if not ctx.uses_local_storage:
+            if ctx.explicit_id is None:
+                return None, None
+            executable, argv = _resume_spec(normalized, ctx.explicit_id)
+            return (
+                ChatEvidence(
+                    normalized,
+                    ctx.explicit_id,
+                    cwd=cwd,
+                    identity_source="process_argv_startup",
+                    persistence_status="unknown",
+                    resume_executable=executable,
+                    resume_argv=argv,
+                    identity_status="startup_only",
+                ),
+                "CLI_IDENTITY_STARTUP_ONLY",
+            )
+        opened_agy, ambiguous_open = _opened_agy_sessions(pid, runner)
+        if ambiguous_open:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        opened_id, opened_persistence = opened_agy[0] if opened_agy else (None, None)
+        if ctx.explicit_id is not None and opened_id is not None and ctx.explicit_id != opened_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        value = opened_id or ctx.explicit_id
+        if value is None:
+            return None, None
+        executable, argv = _resume_spec(normalized, value)
+        is_opened = opened_id is not None
+        return (
+            ChatEvidence(
+                normalized,
+                value,
+                cwd=cwd,
+                identity_source="process_open_file" if is_opened else "process_argv_startup",
+                persistence_status=opened_persistence if is_opened else "unknown",
+                resume_executable=executable,
+                resume_argv=argv,
+                identity_status="verified" if is_opened else "startup_only",
+            ),
+            None if is_opened else "CLI_IDENTITY_STARTUP_ONLY",
+        )
     if normalized in _DSH_CLIS:
         ctx = _dsh_command_context(pid, normalized, runner)
         if ctx.ambiguous_id:
@@ -2279,7 +2568,7 @@ class CliRecoveryAdapter:
                 # switch in the same PID must not inherit the old UUID.
         elif passive_chat is not None:
             supplied_chat = passive_chat
-        if normalized_cli in {"claude", "codex", "dsh", "dsh-tui", "kiro"} and passive_error is not None:
+        if normalized_cli in {"agy", "claude", "codex", "dsh", "dsh-tui", "kiro"} and passive_error is not None:
             if passive_error == "CLI_IDENTITY_AMBIGUOUS":
                 passive_reason = "multiple process-bound chat UUIDs were observed"
                 passive_gap = "multiple process-bound chat UUIDs were observed"

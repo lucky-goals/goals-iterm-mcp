@@ -883,6 +883,80 @@ class ProcessInspectionTests(unittest.TestCase):
         )
         self.assertEqual(observed_wrapper_cli, "dsh-tui")
 
+    def test_executable_name_and_diagnostic_preserve_agy_identity(self):
+        self.assertEqual(
+            _executable_name(
+                "/Users/example/.local/bin/agy --model gemini-4-neon-high --conversation 12345678-1234-4234-8234-1234567890ab"
+            ),
+            "agy",
+        )
+        row = make_row()
+        chat_id = "12345678-1234-4234-8234-1234567890ab"
+        verified_probe = {
+            "state": "busy",
+            "reason": "active_job_on_tty",
+            "identity": {"pid": 301, "start": "agy-start", "tty": "ttys005"},
+            "process": {
+                "available": True,
+                "identity": {"pid": 100, "start": "shell-start", "tty": "ttys005"},
+                "tty": "ttys005",
+                "active_jobs": [
+                    {
+                        "identity": {"pid": 301, "start": "agy-start", "tty": "ttys005"},
+                        "executable": "agy",
+                        "foreground": True,
+                    }
+                ],
+                "stopped_jobs": [],
+            },
+            "cli_evidence": {
+                "recognized": True,
+                "cli": "agy",
+                "identity": {"pid": 301, "start": "agy-start", "tty": "ttys005"},
+                "activity": "unknown",
+                "source": "process_open_file",
+                "reason": "recognized CLI has no registered process binding",
+            },
+            "cli_sessions": [
+                {
+                    "cli": "agy",
+                    "chat_uuid": chat_id,
+                    "identity_source": "process_open_file",
+                    "identity_status": "verified",
+                    "persistence_status": "saved",
+                }
+            ],
+        }
+        diag = ClosingBackend.diagnostic(row, verified_probe)
+        self.assertTrue(diag["cli"]["recognized"])
+        self.assertEqual(diag["cli"]["name"], "agy")
+        self.assertEqual(diag["cli"]["sessions"][0]["chat_uuid"], chat_id)
+        self.assertEqual(diag["cli"]["sessions"][0]["persistence_status"], "saved")
+        self.assertEqual(diag["close_readiness"]["status"], "blocked")
+
+        missing_probe = dict(
+            verified_probe,
+            blocked_code="CLI_IDENTITY_MISSING",
+            cli_evidence={
+                "recognized": True,
+                "cli": "agy",
+                "identity": {"pid": 301, "start": "agy-start", "tty": "ttys005"},
+                "activity": "unknown",
+                "source": "agy_pid",
+                "reason": "agy has no single recoverable foreground chat session",
+                "blocked_code": "CLI_IDENTITY_MISSING",
+            },
+            cli_sessions=[],
+        )
+        missing_diag = ClosingBackend.diagnostic(row, missing_probe)
+        self.assertTrue(missing_diag["cli"]["recognized"])
+        self.assertEqual(missing_diag["cli"]["name"], "agy")
+        self.assertEqual(missing_diag["cli"]["identity_source"], "agy_pid")
+        self.assertEqual(
+            missing_diag["cli"]["activity"]["reason"],
+            "agy has no single recoverable foreground chat session",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

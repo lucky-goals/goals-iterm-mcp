@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 import uuid
 
-from goals_iterm_mcp.cli_recovery import CliRecoveryAdapter
+from goals_iterm_mcp.cli_recovery import CliRecoveryAdapter, normalize_cli
 
 
 PID = __import__("os").getpid()
@@ -414,6 +414,191 @@ class CliRecoveryTests(unittest.TestCase):
 
         self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING")
         self.assertEqual(probe["cli_sessions"], [])
+
+    def test_agy_normalization_excludes_desktop_and_helper_binaries(self):
+        for name in ("agy", "agy.exe", "/Users/example/.local/bin/agy", "antigravity-cli"):
+            self.assertEqual(normalize_cli(name), "agy")
+        for non_cli in (
+            "antigravity",
+            "Antigravity",
+            "Antigravity Helper",
+            "agy-desktop-helper",
+            "agy-desktop-rtc",
+            "agy-desktop-script",
+            "language_server",
+        ):
+            self.assertIsNone(normalize_cli(non_cli))
+
+    def test_unregistered_agy_without_open_files_is_blocked(self):
+        adapter = CliRecoveryAdapter(runner=lambda _argv, **_kwargs: b"")
+
+        probe = adapter.observe("s1", cli="agy", pid=PID, process_start="start-1").as_probe()
+
+        self.assertEqual(probe["cli_sessions"], [])
+        self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING")
+        self.assertEqual(probe["identity_source"], "agy_pid")
+
+    def test_agy_explicit_conversation_argv_is_startup_only_and_redacted(self):
+        for cmd in (
+            f"/Users/example/.local/bin/agy --model gemini-4-neon-high --conversation {CHAT} --settings secret-token",
+            f"agy --conversation={CHAT}",
+            f"agy -conversation {CHAT}",
+            f"agy --resume {CHAT}",
+            f"agy --resume={CHAT}",
+            f"agy -r {CHAT}",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="agy", pid=PID, process_start="start-1"
+            ).as_probe()
+
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY", msg=cmd)
+            self.assertEqual(probe["cli_sessions"][0]["cli"], "agy", msg=cmd)
+            self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT, msg=cmd)
+            self.assertEqual(
+                probe["cli_sessions"][0]["resume"],
+                {"executable": "agy", "argv": ["--conversation", CHAT]},
+                msg=cmd,
+            )
+            self.assertNotIn("secret-token", json.dumps(probe))
+
+    def test_agy_conflicting_conversation_argv_is_ambiguous(self):
+        for cmd in (
+            f"agy --conversation {CHAT} --conversation {OTHER_CHAT}",
+            f"agy --conversation {CHAT} -r {OTHER_CHAT}",
+            f"agy --resume {CHAT} --conversation={OTHER_CHAT}",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="agy", pid=PID, process_start="start-1"
+            ).as_probe()
+
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_AMBIGUOUS", msg=cmd)
+            self.assertEqual(probe["cli_sessions"], [], msg=cmd)
+
+    def test_agy_open_presence_and_conversation_db_binding(self):
+        presence = f"/Users/example/.gemini/antigravity-cli/presence/{CHAT}.lock"
+        db = f"/Users/example/.gemini/antigravity-cli/conversations/{CHAT}.db"
+
+        def runner(argv, **_kwargs):
+            if "command=" in argv:
+                return f"agy --conversation {CHAT}".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{presence}\nn{db}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner).observe(
+            "s1", cli="agy", pid=PID, process_start="start-1"
+        ).as_probe()
+
+        self.assertNotIn("blocked_code", probe)
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["identity_source"], "process_open_file")
+        self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+        self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "saved")
+        self.assertEqual(
+            probe["cli_sessions"][0]["resume"],
+            {"executable": "agy", "argv": ["--conversation", CHAT]},
+        )
+
+    def test_agy_argv_conflict_with_open_presence_is_ambiguous(self):
+        presence = f"/Users/example/.gemini/antigravity-cli/presence/{OTHER_CHAT}.lock"
+
+        def runner(argv, **_kwargs):
+            if "command=" in argv:
+                return f"agy --conversation {CHAT}".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{presence}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner).observe(
+            "s1", cli="agy", pid=PID, process_start="start-1"
+        ).as_probe()
+
+        self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+        self.assertEqual(probe["cli_sessions"], [])
+
+    def test_agy_print_mode_uses_open_conversation_db_and_ignores_summaries_db(self):
+        summaries = "/Users/example/.gemini/antigravity-cli/conversation_summaries.db"
+        conv_wal = f"/Users/example/.gemini/antigravity-cli/conversations/{CHAT}.db-wal"
+
+        def runner(argv, **_kwargs):
+            if "command=" in argv:
+                # "acp" inside the prompt argument must not trigger non-chat mode.
+                return b"agy -p fix acp routing bug --output-format json"
+            if "-Fn" in argv:
+                return f"p{PID}\nn{summaries}\nn{conv_wal}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner).observe(
+            "s1", cli="agy", pid=PID, process_start="start-1"
+        ).as_probe()
+
+        self.assertNotIn("blocked_code", probe)
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["identity_source"], "process_open_file")
+        self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+
+    def test_agy_non_chat_subcommands_and_bg_updater_refuse_single_session_claim(self):
+        presence = f"/Users/example/.gemini/antigravity-cli/presence/{CHAT}.lock"
+        for cmd in (
+            "agy acp --stdio",
+            "agy mcp list",
+            "agy plugin list",
+            "agy remote-control start",
+            "/Users/example/.local/bin/agy --bg-updater --app_data_dir=antigravity-cli --gemini_dir=.gemini",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                if "-Fn" in argv:
+                    return f"p{PID}\nn{presence}\n".encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="agy", pid=PID, process_start="start-1"
+            ).as_probe()
+
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING", msg=cmd)
+            self.assertEqual(probe["cli_sessions"], [], msg=cmd)
+
+    def test_agy_remote_agent_skips_local_storage(self):
+        presence = f"/Users/example/.gemini/antigravity-cli/presence/{CHAT}.lock"
+
+        def runner_no_id(argv, **_kwargs):
+            if "command=" in argv:
+                return b"agy --remote-agent --project my-remote"
+            if "-Fn" in argv:
+                return f"p{PID}\nn{presence}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner_no_id).observe(
+            "s1", cli="agy", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING")
+        self.assertEqual(probe["cli_sessions"], [])
+
+        def runner_with_id(argv, **_kwargs):
+            if "command=" in argv:
+                return f"agy --remote-agent --conversation {CHAT}".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{presence}\n".encode()
+            return b""
+
+        probe_id = CliRecoveryAdapter(runner=runner_with_id).observe(
+            "s1", cli="agy", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(probe_id["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY")
+        self.assertEqual(probe_id["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe_id["cli_sessions"][0]["identity_status"], "startup_only")
 
 
 if __name__ == "__main__":

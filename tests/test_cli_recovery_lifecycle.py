@@ -6,10 +6,10 @@ CLI, attach to iTerm, or read a user's real transcript.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
@@ -17,6 +17,8 @@ from unittest import mock
 import signal
 
 from goals_iterm_mcp.cli_recovery import CliRecoveryAdapter, _dsh_zstd_executable
+from goals_iterm_mcp.closing import CloseService, RecoveryStore
+from goals_iterm_mcp.closing_backend import ClosingBackend
 
 
 PID = os.getpid()
@@ -34,10 +36,12 @@ class ProcessEvidenceRunner:
         opened: str | None = None,
         start: str = START,
         executable: str | None = None,
+        command: str | None = None,
     ):
         self.opened = opened
         self.start = start
         self.executable = executable
+        self.command = command
 
     def __call__(self, argv, **_kwargs):
         if "pid=,lstart=,state=" in argv:
@@ -45,7 +49,7 @@ class ProcessEvidenceRunner:
         if "comm=" in argv:
             return (self.executable or "").encode()
         if "command=" in argv:
-            return b""
+            return (self.command or "").encode()
         if "-Fn" in argv:
             if self.opened is None:
                 return b""
@@ -502,6 +506,274 @@ class CliRecoveryLifecycleTests(unittest.TestCase):
 
         self.assertEqual(result["cli_exit_status"], "exited")
         self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+
+    def test_agy_presence_lock_disambiguates_subagent_conversation_db(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / ".gemini" / "antigravity-cli"
+            presence_dir = app_dir / "presence"
+            conv_dir = app_dir / "conversations"
+            presence_dir.mkdir(parents=True)
+            conv_dir.mkdir(parents=True)
+            main_lock = presence_dir / f"{CHAT}.lock"
+            main_db = conv_dir / f"{CHAT}.db"
+            sub_db = conv_dir / f"{OTHER_CHAT}.db"
+            main_lock.write_text("", encoding="utf-8")
+            main_db.write_bytes(b"SQLite format 3\x00" + b"x" * 64)
+            sub_db.write_bytes(b"SQLite format 3\x00" + b"y" * 64)
+
+            class MultiOpenRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{main_lock}\nn{main_db}\nn{sub_db}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe = CliRecoveryAdapter(home=tmp, runner=MultiOpenRunner()).observe(
+                "s1", cli="agy", pid=PID, process_start=START
+            ).as_probe()
+
+        self.assertIsNone(probe.get("blocked_code"))
+        self.assertEqual(len(probe["cli_sessions"]), 1)
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+        self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "saved")
+
+    def test_agy_two_open_presence_locks_or_two_dbs_without_presence_stay_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / ".gemini" / "antigravity-cli"
+            presence_dir = app_dir / "presence"
+            conv_dir = app_dir / "conversations"
+            presence_dir.mkdir(parents=True)
+            conv_dir.mkdir(parents=True)
+            lock_a = presence_dir / f"{CHAT}.lock"
+            lock_b = presence_dir / f"{OTHER_CHAT}.lock"
+            db_a = conv_dir / f"{CHAT}.db"
+            db_b = conv_dir / f"{OTHER_CHAT}.db"
+            for path in (lock_a, lock_b, db_a, db_b):
+                path.write_bytes(b"data")
+
+            class DualPresenceRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{lock_a}\nn{lock_b}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe_locks = CliRecoveryAdapter(home=tmp, runner=DualPresenceRunner()).observe(
+                "s1", cli="agy", pid=PID, process_start=START
+            ).as_probe()
+            self.assertEqual(probe_locks["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+            self.assertEqual(probe_locks["cli_sessions"], [])
+
+            class DualDbRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{db_a}\nn{db_b}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe_dbs = CliRecoveryAdapter(home=tmp, runner=DualDbRunner()).observe(
+                "s1", cli="agy", pid=PID, process_start=START
+            ).as_probe()
+            self.assertEqual(probe_dbs["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+            self.assertEqual(probe_dbs["cli_sessions"], [])
+
+    def test_agy_open_presence_without_db_has_empty_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            presence_dir = Path(tmp) / ".gemini" / "antigravity-cli" / "presence"
+            presence_dir.mkdir(parents=True)
+            lock_path = presence_dir / f"{CHAT}.lock"
+            lock_path.write_text("", encoding="utf-8")
+
+            probe = CliRecoveryAdapter(
+                home=tmp, runner=ProcessEvidenceRunner(opened=str(lock_path))
+            ).observe("s1", cli="agy", pid=PID, process_start=START).as_probe()
+
+        self.assertIsNone(probe.get("blocked_code"))
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "empty")
+
+    def test_agy_exit_session_signals_verified_and_refuses_startup_only(self):
+        lock_path = f"/Users/example/.gemini/antigravity-cli/presence/{CHAT}.lock"
+        adapter = CliRecoveryAdapter(runner=ProcessEvidenceRunner(opened=lock_path))
+        adapter.register(
+            "s1",
+            cli="agy",
+            pid=PID,
+            process_start=START,
+            chat_uuid=CHAT,
+        )
+        probe = adapter.observe("s1", process_start=START).as_probe()
+        probe["state"] = "busy"
+
+        with (
+            mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+            mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+            mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+            mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as kill,
+        ):
+            result = adapter.exit_session({"session_id": "s1"}, probe, force=True)
+
+        self.assertEqual(result["cli_exit_status"], "exited")
+        self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+
+        startup_adapter = CliRecoveryAdapter(
+            runner=ProcessEvidenceRunner(command=f"agy --conversation {CHAT}")
+        )
+        startup_probe = startup_adapter.observe(
+            "s2", cli="agy", pid=PID, process_start=START
+        ).as_probe()
+        startup_probe["state"] = "busy"
+        with mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as startup_kill:
+            with self.assertRaises(RuntimeError):
+                startup_adapter.exit_session({"session_id": "s2"}, startup_probe, force=True)
+        startup_kill.assert_not_called()
+
+    def test_agy_close_service_end_to_end_persists_receipt_and_fails_closed(self):
+        class NativeSession:
+            def __init__(self, owner):
+                self.owner = owner
+
+            async def async_close(self, *, force=False):
+                self.owner.closed.append(("session", "s1", force))
+                self.owner.rows.clear()
+
+        class FakeIterm:
+            def __init__(self):
+                self.native = NativeSession(self)
+                self.rows = [
+                    {
+                        "session_id": "s1",
+                        "window_id": "w1",
+                        "tab_id": "t1",
+                        "name": "amber",
+                        "target": {"session_id": "s1", "session_epoch": "e1", "broker_epoch": "b1"},
+                        "_session": self.native,
+                    }
+                ]
+                self.closed = []
+
+            async def list_sessions(self):
+                return [dict(item) for item in self.rows]
+
+        shell_start = "Mon Oct 20 09:59:00 2026"
+        process_snapshot = {
+            "available": True,
+            "identity": {"pid": 100, "start": shell_start, "tty": "ttys005"},
+            "tty": "ttys005",
+            "active_jobs": [
+                {
+                    "pid": PID,
+                    "ppid": 100,
+                    "executable": "agy",
+                    "foreground": True,
+                    "identity": {"pid": PID, "start": START, "tty": "ttys005"},
+                }
+            ],
+            "stopped_jobs": [],
+        }
+
+        class FakeProcessProvider:
+            def __init__(self):
+                self.exited = False
+
+            def __call__(self, _row):
+                if self.exited:
+                    return {
+                        "available": True,
+                        "identity": {"pid": 100, "start": shell_start, "tty": "ttys005"},
+                        "tty": "ttys005",
+                        "active_jobs": [],
+                        "stopped_jobs": [],
+                    }
+                return dict(process_snapshot)
+
+            def verify_interrupt(self, identity, row=None, probe=None):
+                self.exited = True
+                return {"verified": True, "complete": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = Path(tmp) / ".gemini" / "antigravity-cli"
+            (app_dir / "presence").mkdir(parents=True)
+            (app_dir / "conversations").mkdir(parents=True)
+            lock_path = app_dir / "presence" / f"{CHAT}.lock"
+            db_path = app_dir / "conversations" / f"{CHAT}.db"
+            lock_path.write_text("", encoding="utf-8")
+            db_path.write_bytes(b"SQLite format 3\x00" + b"z" * 32)
+
+            class ScopedAgyRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "pid=,lstart=,state=" in argv:
+                        target_pid = int(argv[argv.index("-p") + 1])
+                        if target_pid == 100:
+                            return f"100 {shell_start} S".encode()
+                    return super().__call__(argv, **kwargs)
+
+            iterm = FakeIterm()
+            adapter = CliRecoveryAdapter(
+                home=tmp,
+                runner=ScopedAgyRunner(opened=str(lock_path), executable="agy"),
+            )
+            fake_process = FakeProcessProvider()
+            backend = ClosingBackend(
+                iterm,
+                prompt_reader=lambda _row: (
+                    {
+                        "available": True,
+                        "state": "EDITING",
+                        "command_range": ({"x": 0, "y": 0}, {"x": 0, "y": 0}),
+                    }
+                    if fake_process.exited
+                    else {"available": False, "state": "unknown"}
+                ),
+                process_provider=fake_process,
+                cli_adapter=adapter,
+            )
+            store = RecoveryStore(Path(tmp) / "recovery")
+            with (
+                mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+                mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as kill,
+            ):
+                result = asyncio.run(
+                    CloseService(backend, store=store).run("session", session_id="s1", force=True)
+                )
+
+            self.assertEqual(result["status"], "closed")
+            self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+            self.assertEqual(len(result["closed_sessions"]), 1)
+            chat_rec = result["closed_sessions"][0]["cli_sessions"][0]
+            self.assertEqual(chat_rec["cli"], "agy")
+            self.assertEqual(chat_rec["chat_uuid"], CHAT)
+            self.assertEqual(
+                chat_rec["resume"],
+                {"executable": "agy", "argv": ["--conversation", CHAT]},
+            )
+            receipt_path = Path(result["recovery_record_path"])
+            self.assertTrue(receipt_path.is_file())
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["sessions"][0]["cli_sessions"][0]["chat_uuid"], CHAT)
+
+            # Non-chat agy acp process must fail closed even with force=True.
+            acp_iterm = FakeIterm()
+            acp_adapter = CliRecoveryAdapter(
+                home=tmp,
+                runner=ProcessEvidenceRunner(
+                    opened=str(lock_path), executable="agy", command="agy acp --stdio"
+                ),
+            )
+            acp_backend = ClosingBackend(
+                acp_iterm,
+                prompt_reader=lambda _row: {"available": False, "state": "unknown"},
+                process_provider=lambda _row: dict(process_snapshot),
+                cli_adapter=acp_adapter,
+            )
+            with mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as acp_kill:
+                refused = asyncio.run(
+                    CloseService(acp_backend, store=store).run("session", session_id="s1", force=True)
+                )
+            self.assertEqual(refused["status"], "refused")
+            self.assertEqual(refused["code"], "CLI_IDENTITY_MISSING")
+            acp_kill.assert_not_called()
+            self.assertEqual(acp_iterm.closed, [])
 
 
 if __name__ == "__main__":
