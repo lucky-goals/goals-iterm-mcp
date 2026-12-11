@@ -669,13 +669,14 @@ class CliRecoveryTests(unittest.TestCase):
             (sess_dir / "messages.jsonl").write_text('{"role":"user"}\n', encoding="utf-8")
 
             # Active lease owned by grandchild node worker + stale lease from dead PID.
+            # Use 23:59Z so acquiredAt is >= lstart ("15:39:12") in every timezone (-12..+14).
             (lease_dir / f"{sess_id}.lease").write_text(
                 json.dumps(
                     {
                         "v": 1,
                         "pid": node_pid,
                         "parentPid": bun_pid,
-                        "acquiredAt": "2026-12-11T07:39:16.602Z",
+                        "acquiredAt": "2026-12-11T23:59:16.602Z",
                         "token": "lease-secret-token",
                         "clientName": "kiro-cli",
                     }

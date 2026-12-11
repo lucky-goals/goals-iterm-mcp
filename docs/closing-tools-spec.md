@@ -1,6 +1,6 @@
 # Terminal closing tools — implementation contract
 
-Status: implementation specification for goals-iterm-mcp 0.2.7 (v0.2.7), 2026-12-11. This
+Status: implementation specification for goals-iterm-mcp 0.2.8 (v0.2.8), 2026-12-11. This
 supersedes the earlier proposal that `clean_all_sessions` refused the entire
 request when one session was busy. The four closing tools were first introduced
 in version 0.2.0.
@@ -8,7 +8,7 @@ in version 0.2.0.
 ## Read-only capability audit
 
 The 0.2.1 package also registers the read-only `inspect_sessions` diagnostic.
-It is included alongside the four closing tools. The complete 0.2.7 package exposes
+It is included alongside the four closing tools. The complete 0.2.8 package exposes
 14 tools (including `activate_session`), including four read-only tools: `list_sessions`, `read_screen`,
 `read_history`, and `inspect_sessions`.
 

@@ -876,7 +876,7 @@ class CliRecoveryLifecycleTests(unittest.TestCase):
                         "v": 1,
                         "pid": node_pid,
                         "parentPid": bun_pid,
-                        "acquiredAt": "2026-10-20T10:00:05.000Z",
+                        "acquiredAt": "2026-10-20T23:59:05.000Z",
                     }
                 ),
                 encoding="utf-8",
