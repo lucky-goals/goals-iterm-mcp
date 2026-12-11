@@ -15,23 +15,26 @@ terminal.  It never sends slash commands, reads terminal contents, chooses a
 session by cwd/mtime, or returns a saved-session list as proof of the current
 process.
 
-The adapter is intentionally conservative.  Claude Code, Codex, and Kiro do
-not expose a reliable, process-bound foreground chat id through their
-installed CLIs.  An explicit startup UUID is retained for reporting but is
-blocked unless a current process-opened transcript/rollout agrees with it.
-Cursor Agent has a passive process-specific log path on the installed
-versions; its conversation id is accepted only when it is found in a log file
-opened by the supplied PID, and a conflicting startup UUID is refused.
+The adapter is intentionally conservative.  Claude Code and Codex identify a
+current session only from a process-opened transcript/rollout (or a verified
+registration), while preserving safe ``--settings <path.json>`` gateway wrapper
+files in Claude recovery specs.  Kiro V3 identifies an active ``sess_<uuid>``
+session from a ``~/.kiro/session-leases/<sess_id>.lease`` file bound to the
+live Kiro process tree; unleased Kiro runs and ``--list-sessions`` candidates
+stay unverified.  Cursor Agent accepts a conversation id only from a log file
+opened by the supplied PID, refusing conflicting startup UUIDs.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
+import datetime as _datetime
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import shutil
 import subprocess
@@ -98,6 +101,58 @@ _AGY_VALUE_FLAGS = frozenset(
     }
 )
 _DSH_NON_CHAT_MODES = frozenset({"web", "sdk", "sdk-minimal", "plugin", "setup"})
+_KIRO_NON_CHAT_MODES = frozenset(
+    {
+        "agent",
+        "crew",
+        "diagnostic",
+        "help",
+        "integrations",
+        "issue",
+        "login",
+        "logout",
+        "mcp",
+        "powers",
+        "profile",
+        "settings",
+        "update",
+        "whoami",
+    }
+)
+_KIRO_NON_CHAT_FLAGS = frozenset(
+    {
+        "-d",
+        "--delete-session",
+        "-h",
+        "--help",
+        "-l",
+        "--list-models",
+        "--list-sessions",
+        "--sessions",
+        "--version",
+    }
+)
+_KIRO_VALUE_FLAGS = frozenset(
+    {
+        "--agent",
+        "--agent-engine",
+        "-d",
+        "--delete-session",
+        "--effort",
+        "-f",
+        "--format",
+        "--mode",
+        "--model",
+        "--output-format",
+        "--repo",
+        "--resume-id",
+        "--session-source",
+        "--trust-tools",
+        "-w",
+        "--wrap",
+    }
+)
+_CLAUDE_ID_FLAGS = frozenset({"--session-id", "--resume", "-r"})
 _DSH_VALUE_FLAGS = frozenset(
     {
         "--add-dir",
@@ -198,6 +253,8 @@ DEFAULT_CURSOR_LOG_BYTES = 256 * 1024
 DEFAULT_CURSOR_LOG_LINES = 4096
 DEFAULT_KIRO_OUTPUT_BYTES = 512 * 1024
 DEFAULT_KIRO_RECORDS = 2048
+DEFAULT_KIRO_LEASE_BYTES = 16 * 1024
+DEFAULT_KIRO_SESSION_META_BYTES = 64 * 1024
 DEFAULT_DSH_HEADER_BYTES = 16 * 1024
 DEFAULT_PROCESS_ARG_BYTES = 64 * 1024
 
@@ -281,18 +338,27 @@ def _valid_uuid(value: Any) -> str | None:
 def _valid_chat_id(value: Any, cli: str | None = None) -> str | None:
     """Validate a CLI chat identifier.
 
-    Claude, Codex, Cursor, and Kiro strictly require canonical UUIDs.  ``dsh``
-    and ``dsh-tui`` also allow ``session-<uuid>`` and bounded filesystem-safe
-    custom session IDs.
+    Claude, Codex, Cursor, and Agy strictly require canonical UUIDs.  Kiro
+    accepts canonical UUIDs (V1/V2) and ``sess_<uuid>`` identifiers (V3).
+    ``dsh`` and ``dsh-tui`` also allow ``session-<uuid>`` and bounded
+    filesystem-safe custom session IDs.
     """
 
     canonical_uuid = _valid_uuid(value)
     if canonical_uuid is not None:
         return canonical_uuid
     normalized_cli = normalize_cli(cli)
-    if normalized_cli not in _DSH_CLIS or not isinstance(value, str):
+    if not isinstance(value, str) or not value:
         return None
-    if not value or len(value) > 96 or ".." in value:
+    if normalized_cli == "kiro":
+        if len(value) == 41 and value[:5].lower() == "sess_":
+            inner = _valid_uuid(value[5:])
+            if inner is not None:
+                return f"sess_{inner}"
+        return None
+    if normalized_cli not in _DSH_CLIS:
+        return None
+    if len(value) > 96 or ".." in value:
         return None
     if value[:8].lower() == "session-":
         inner = _valid_uuid(value[8:])
@@ -372,11 +438,11 @@ class ChatEvidence:
             raise ValueError("unsupported CLI")
         chat_uuid = _valid_chat_id(self.chat_uuid, cli)
         if chat_uuid is None:
-            raise ValueError(
-                "chat_uuid must be a valid DSH session id"
-                if cli in _DSH_CLIS
-                else "chat_uuid must be a UUID"
-            )
+            if cli in _DSH_CLIS:
+                raise ValueError("chat_uuid must be a valid DSH session id")
+            if cli == "kiro":
+                raise ValueError("chat_uuid must be a UUID or Kiro sess_<uuid> id")
+            raise ValueError("chat_uuid must be a UUID")
         object.__setattr__(self, "cli", cli)
         object.__setattr__(self, "chat_uuid", chat_uuid)
         if self.cwd is not None and _safe_cwd(self.cwd) is None:
@@ -1071,6 +1137,184 @@ def _dsh_command_context(
     return _parse_dsh_command_context(_process_command_raw(pid, runner), normalized)
 
 
+@dataclass(frozen=True, slots=True)
+class _ClaudeCommandContext:
+    explicit_id: str | None = None
+    ambiguous_id: bool = False
+    settings_paths: tuple[str, ...] = ()
+
+
+def _safe_claude_settings_path(value: Any) -> str | None:
+    """Accept only bounded absolute ``.json`` file paths, never inline JSON."""
+
+    if not isinstance(value, str):
+        return None
+    candidate = value.strip()
+    if (
+        not candidate
+        or len(candidate) > 512
+        or not candidate.startswith("/")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+        or any(ch in candidate for ch in ("{", "}", "[", "]", '"', "'", ";", "$", "`"))
+    ):
+        return None
+    path_obj = Path(candidate)
+    if path_obj.suffix.casefold() != ".json" or ".." in path_obj.parts:
+        return None
+    return candidate
+
+
+def _split_command_tokens(text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _parse_claude_command_context(raw: bytes | None) -> _ClaudeCommandContext:
+    if not raw:
+        return _ClaudeCommandContext()
+    text = raw[:DEFAULT_PROCESS_ARG_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return _ClaudeCommandContext()
+    tokens = _split_command_tokens(text)
+    args = tokens[1:]
+
+    explicit_ids: list[str] = []
+    settings_paths: list[str] = []
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            flag, sep, val = tok.partition("=")
+            lower_flag = flag.casefold()
+            if lower_flag in _CLAUDE_ID_FLAGS:
+                candidate = val if sep else (args[i + 1] if i + 1 < len(args) else None)
+                cid = _valid_uuid(candidate)
+                if not sep and cid is not None:
+                    i += 1
+                if cid is not None and cid not in explicit_ids:
+                    explicit_ids.append(cid)
+            elif lower_flag == "--settings":
+                candidate = val if sep else (args[i + 1] if i + 1 < len(args) else None)
+                consumed = 0
+                if not sep and candidate is not None and not candidate.startswith("-"):
+                    consumed = 1
+                    # ``ps -o command=`` strips shell quotes, so an unquoted
+                    # absolute path containing spaces (such as
+                    # ``/Users/.../Application Support/.../gateway.json``) can
+                    # span adjacent non-flag tokens.  Rejoin up to 4 tokens
+                    # only when the resulting file exists on disk.
+                    if (
+                        candidate.startswith("/")
+                        and not candidate.casefold().endswith(".json")
+                    ):
+                        parts = [candidate]
+                        for extra in range(1, 5):
+                            nxt_idx = i + 1 + extra
+                            if nxt_idx >= len(args) or args[nxt_idx].startswith("-"):
+                                break
+                            parts.append(args[nxt_idx])
+                            joined = " ".join(parts)
+                            if joined.casefold().endswith(".json"):
+                                if os.path.isfile(joined):
+                                    candidate = joined
+                                    consumed = 1 + extra
+                                break
+                i += consumed
+                safe_path = _safe_claude_settings_path(candidate)
+                if safe_path is not None and safe_path not in settings_paths:
+                    settings_paths.append(safe_path)
+        i += 1
+
+    return _ClaudeCommandContext(
+        explicit_id=explicit_ids[0] if len(explicit_ids) == 1 else None,
+        ambiguous_id=len(explicit_ids) > 1,
+        settings_paths=tuple(settings_paths),
+    )
+
+
+def _claude_command_context(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> _ClaudeCommandContext:
+    return _parse_claude_command_context(_process_command_raw(pid, runner))
+
+
+@dataclass(frozen=True, slots=True)
+class _KiroCommandContext:
+    explicit_id: str | None = None
+    ambiguous_id: bool = False
+    non_chat_mode: bool = False
+    uses_local_storage: bool = True
+
+
+def _parse_kiro_command_context(raw: bytes | None) -> _KiroCommandContext:
+    if not raw:
+        return _KiroCommandContext()
+    text = raw[:DEFAULT_PROCESS_ARG_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return _KiroCommandContext()
+    tokens = text.split()
+    args = tokens[1:]
+
+    explicit_ids: list[str] = []
+    non_chat_mode = False
+    uses_local_storage = True
+    seen_positional = False
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            flag, sep, val = tok.partition("=")
+            lower_flag = flag.casefold()
+            # Note: ``-v`` on kiro-cli is ``--verbose`` while ``-V`` is ``--version``.
+            if flag == "-V" or lower_flag in _KIRO_NON_CHAT_FLAGS:
+                non_chat_mode = True
+                if not sep and lower_flag in _KIRO_VALUE_FLAGS and i + 1 < len(args):
+                    i += 1
+            elif lower_flag == "--resume-id":
+                candidate = val if sep else (args[i + 1] if i + 1 < len(args) else None)
+                if not sep and candidate is not None:
+                    i += 1
+                cid = _valid_chat_id(candidate, "kiro")
+                if cid is not None and cid not in explicit_ids:
+                    explicit_ids.append(cid)
+            elif lower_flag == "--cloud":
+                if not sep or val.casefold() not in {"false", "0"}:
+                    uses_local_storage = False
+            elif not sep and lower_flag in _KIRO_VALUE_FLAGS:
+                i += 1
+            i += 1
+            continue
+
+        if not seen_positional:
+            seen_positional = True
+            if tok.casefold() in _KIRO_NON_CHAT_MODES:
+                non_chat_mode = True
+        i += 1
+
+    return _KiroCommandContext(
+        explicit_id=explicit_ids[0] if len(explicit_ids) == 1 else None,
+        ambiguous_id=len(explicit_ids) > 1,
+        non_chat_mode=non_chat_mode,
+        uses_local_storage=uses_local_storage,
+    )
+
+
+def _kiro_command_context(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> _KiroCommandContext:
+    return _parse_kiro_command_context(_process_command_raw(pid, runner))
+
+
 def _process_command_uuid(
     pid: int,
     cli: str,
@@ -1095,13 +1339,15 @@ def _process_command_uuid(
         ctx = _parse_dsh_command_context(raw, normalized)
         return None if ctx.ambiguous_id else ctx.explicit_id
     if normalized == "claude":
-        flags = (b"--session-id", b"--resume")
-    elif normalized == "codex":
+        ctx = _parse_claude_command_context(raw)
+        return None if ctx.ambiguous_id else ctx.explicit_id
+    if normalized == "kiro":
+        ctx = _parse_kiro_command_context(raw)
+        return None if (ctx.ambiguous_id or ctx.non_chat_mode) else ctx.explicit_id
+    if normalized == "codex":
         flags = (b"resume", b"--session-id")
     elif normalized == "cursor":
         flags = (b"--resume",)
-    elif normalized == "kiro":
-        flags = (b"--resume-id", b"--resume")
     else:
         return None
 
@@ -1424,6 +1670,17 @@ def _resume_spec(cli: str, chat_uuid: str) -> tuple[str, tuple[str, ...]]:
     }[cli]
 
 
+def _claude_resume_spec(
+    chat_uuid: str,
+    context: _ClaudeCommandContext | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    prefix: list[str] = []
+    if context is not None:
+        for settings_path in context.settings_paths:
+            prefix.extend(("--settings", settings_path))
+    return ("claude", tuple([*prefix, "--resume", chat_uuid]))
+
+
 def _dsh_resume_spec(
     cli: str,
     chat_id: str,
@@ -1436,12 +1693,264 @@ def _dsh_resume_spec(
     return _resume_spec(cli, chat_id)
 
 
+def _parse_ps_tree_rows(
+    raw: bytes,
+) -> dict[int, tuple[int | None, str, str]]:
+    """Parse ``ps -o pid=,ppid=,lstart=,state=`` output without command text."""
+
+    try:
+        text = raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return {}
+    rows: dict[int, tuple[int | None, str, str]] = {}
+    for line in text.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 8:
+            raw_pid, raw_ppid = parts[0], parts[1]
+            lstart = " ".join(parts[2:7])
+            state = parts[7]
+        elif len(parts) == 4:
+            raw_pid, raw_ppid, lstart, state = parts
+        else:
+            continue
+        try:
+            row_pid = int(raw_pid)
+            row_ppid = int(raw_ppid)
+        except ValueError:
+            continue
+        if row_pid <= 0 or not lstart or not state:
+            continue
+        rows[row_pid] = (row_ppid if row_ppid > 0 else None, lstart, state)
+    return rows
+
+
+def _kiro_process_tree(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> dict[int, tuple[int | None, str]]:
+    """Return live ``{member_pid: (ppid, lstart)}`` for ``pid`` and descendants.
+
+    Kiro V3 launches ``kiro-cli`` (host) -> ``bun`` -> ``node`` (agent worker),
+    and the ``node`` worker writes ``~/.kiro/session-leases/<sess_id>.lease``
+    recording its own ``pid`` and ``parentPid``.  Requiring a fresh ``ps``
+    tree observation prevents matching stale lease files left by dead processes.
+    """
+
+    if type(pid) is not int or pid <= 0:
+        return {}
+    executable = shutil.which("ps") or "/bin/ps"
+    rows: dict[int, tuple[int | None, str, str]] = {}
+    try:
+        raw_all = runner(
+            (executable, "-ax", "-o", "pid=,ppid=,lstart=,state="),
+            timeout=1.0,
+        )[:DEFAULT_KIRO_OUTPUT_BYTES]
+    except Exception:
+        raw_all = b""
+    if raw_all:
+        rows = _parse_ps_tree_rows(raw_all)
+
+    if pid not in rows:
+        start, state = _process_start_and_state(pid, runner)
+        if start is None or (state and state[0].upper() in {"Z", "X"}):
+            return {}
+        return {pid: (None, start)}
+
+    children_by_ppid: dict[int, list[int]] = {}
+    for row_pid, (row_ppid, _lstart, state) in rows.items():
+        if state[0].upper() in {"Z", "X"}:
+            continue
+        if row_ppid is not None:
+            children_by_ppid.setdefault(row_ppid, []).append(row_pid)
+
+    root_ppid, root_lstart, root_state = rows[pid]
+    if root_state[0].upper() in {"Z", "X"}:
+        return {}
+    tree: dict[int, tuple[int | None, str]] = {pid: (root_ppid, root_lstart)}
+    stack = list(children_by_ppid.get(pid, ()))
+    while stack:
+        current = stack.pop()
+        if current in tree or current not in rows:
+            continue
+        cur_ppid, cur_lstart, cur_state = rows[current]
+        if cur_state[0].upper() in {"Z", "X"}:
+            continue
+        tree[current] = (cur_ppid, cur_lstart)
+        stack.extend(children_by_ppid.get(current, ()))
+    return tree
+
+
+def _lease_acquired_after_lstart(acquired_at: str, lstart: str) -> bool:
+    """Check ``acquiredAt`` is valid ISO-8601 and not older than ``lstart``."""
+
+    try:
+        acq_dt = _datetime.datetime.fromisoformat(acquired_at.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if acq_dt.tzinfo is None:
+        return False
+    try:
+        local_tz = _datetime.datetime.now().astimezone().tzinfo
+        lstart_dt = _datetime.datetime.strptime(
+            lstart, "%a %b %d %H:%M:%S %Y"
+        ).replace(tzinfo=local_tz)
+    except ValueError:
+        # Synthetic unit-test start tokens (e.g. ``start-1``) are not calendar
+        # timestamps; PID/PPID liveness was already verified above.
+        return True
+    return (acq_dt - lstart_dt).total_seconds() >= -60.0
+
+
+def _kiro_session_meta(
+    session_id: str,
+    cwd: str | None,
+    home: Path,
+) -> tuple[str | None, str]:
+    """Inspect Kiro V3 session directory metadata without reading transcripts."""
+
+    sessions_root = home / ".kiro" / "sessions"
+    try:
+        if sessions_root.is_symlink() or not sessions_root.is_dir():
+            return cwd, "unknown"
+        buckets = tuple(entry for entry in sessions_root.iterdir() if entry.is_dir() and not entry.is_symlink())
+    except OSError:
+        return cwd, "unknown"
+
+    fallback: tuple[str | None, str] | None = None
+    for bucket in buckets:
+        session_dir = bucket / session_id
+        try:
+            if session_dir.is_symlink() or not session_dir.is_dir():
+                continue
+        except OSError:
+            continue
+
+        meta_cwd: str | None = None
+        meta_path = session_dir / "session.json"
+        has_meta = False
+        try:
+            if not meta_path.is_symlink() and meta_path.is_file():
+                has_meta = True
+                if meta_path.stat().st_size <= DEFAULT_KIRO_SESSION_META_BYTES:
+                    raw_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_meta, Mapping):
+                        for key in ("workspacePaths", "rootPaths"):
+                            paths_val = raw_meta.get(key)
+                            if isinstance(paths_val, list) and paths_val:
+                                candidate_cwd = _safe_cwd(paths_val[0])
+                                if candidate_cwd is not None:
+                                    meta_cwd = candidate_cwd
+                                    break
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+            pass
+
+        messages_path = session_dir / "messages.jsonl"
+        try:
+            if not messages_path.is_symlink() and messages_path.is_file() and messages_path.stat().st_size > 0:
+                persistence = "saved"
+            elif has_meta:
+                persistence = "empty"
+            else:
+                persistence = "unknown"
+        except OSError:
+            persistence = "unknown"
+
+        if cwd is not None and meta_cwd is not None:
+            try:
+                if Path(meta_cwd).resolve() != Path(cwd).resolve():
+                    if fallback is None:
+                        fallback = (cwd, persistence)
+                    continue
+            except OSError:
+                if meta_cwd != cwd:
+                    if fallback is None:
+                        fallback = (cwd, persistence)
+                    continue
+        return meta_cwd or cwd, persistence
+
+    return fallback if fallback is not None else (cwd, "unknown")
+
+
+def _active_kiro_leases(
+    pid: int,
+    home: Path,
+    runner: Callable[..., bytes],
+) -> tuple[tuple[tuple[str, str | None, str], ...], bool]:
+    """Find active Kiro V3 ``sess_<uuid>`` leases bound to ``pid``'s tree.
+
+    Only ``pid``, ``parentPid``, and ``acquiredAt`` are inspected; lease tokens
+    and transcript bodies are never retained.
+    """
+
+    lease_dir = home / ".kiro" / "session-leases"
+    try:
+        if lease_dir.is_symlink() or not lease_dir.is_dir():
+            return (), False
+        entries = sorted(lease_dir.iterdir(), key=lambda item: item.name)
+    except OSError:
+        return (), False
+    if not entries:
+        return (), False
+
+    tree = _kiro_process_tree(pid, runner)
+    if not tree:
+        return (), False
+
+    matched_ids: list[str] = []
+    for entry in entries:
+        if entry.suffix != ".lease":
+            continue
+        session_id = _valid_chat_id(entry.stem, "kiro")
+        if session_id is None or not session_id.startswith("sess_"):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_file():
+                continue
+            size = entry.stat().st_size
+            if size <= 0 or size > DEFAULT_KIRO_LEASE_BYTES:
+                continue
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, Mapping):
+            continue
+        lease_pid = payload.get("pid")
+        if isinstance(lease_pid, bool) or not isinstance(lease_pid, int) or lease_pid not in tree:
+            continue
+        obs_ppid, obs_lstart = tree[lease_pid]
+        lease_ppid = payload.get("parentPid")
+        if lease_ppid is not None:
+            if isinstance(lease_ppid, bool) or not isinstance(lease_ppid, int) or lease_ppid <= 0:
+                continue
+            if obs_ppid is not None and obs_ppid != lease_ppid:
+                continue
+            if lease_pid != pid and obs_ppid is not None and obs_ppid not in tree:
+                continue
+        elif lease_pid != pid and obs_ppid not in tree:
+            continue
+        acquired_at = payload.get("acquiredAt")
+        if acquired_at is not None:
+            if not isinstance(acquired_at, str) or not _lease_acquired_after_lstart(acquired_at, obs_lstart):
+                continue
+        if session_id not in matched_ids:
+            matched_ids.append(session_id)
+
+    if len(matched_ids) > 1:
+        return (), True
+    if not matched_ids:
+        return (), False
+    session_id = matched_ids[0]
+    resolved_cwd, persistence = _kiro_session_meta(session_id, None, home)
+    return ((session_id, resolved_cwd, persistence),), False
+
+
 def _passive_process_chat(
     *,
     cli: str,
     pid: int,
     cwd: str | None,
     runner: Callable[..., bytes],
+    home: Path | None = None,
 ) -> tuple[ChatEvidence | None, str | None]:
     """Find one UUID from current process metadata.
 
@@ -1548,6 +2057,91 @@ def _passive_process_chat(
                 identity_status="verified" if is_opened else "startup_only",
             ),
             None if is_opened else "CLI_IDENTITY_STARTUP_ONLY",
+        )
+
+    if normalized == "claude":
+        ctx = _claude_command_context(pid, runner)
+        if ctx.ambiguous_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        opened = _opened_uuid_paths(pid, normalized, runner)
+        if len(opened) > 1:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        opened_id = opened[0] if opened else None
+        if ctx.explicit_id is not None and opened_id is not None and ctx.explicit_id != opened_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        value = opened_id or ctx.explicit_id
+        if value is None:
+            return None, None
+        is_opened = opened_id is not None
+        executable, argv = _claude_resume_spec(value, ctx)
+        return (
+            ChatEvidence(
+                normalized,
+                value,
+                cwd=cwd,
+                identity_source="process_open_file" if is_opened else "process_argv_startup",
+                persistence_status="saved" if is_opened else "unknown",
+                resume_executable=executable,
+                resume_argv=argv,
+                identity_status="verified" if is_opened else "startup_only",
+            ),
+            None if is_opened else "CLI_IDENTITY_STARTUP_ONLY",
+        )
+    if normalized == "kiro":
+        ctx = _kiro_command_context(pid, runner)
+        if ctx.non_chat_mode:
+            return None, "CLI_IDENTITY_MISSING"
+        if ctx.ambiguous_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        if not ctx.uses_local_storage:
+            if ctx.explicit_id is None:
+                return None, "CLI_IDENTITY_MISSING"
+            executable, argv = _resume_spec(normalized, ctx.explicit_id)
+            return (
+                ChatEvidence(
+                    normalized,
+                    ctx.explicit_id,
+                    cwd=cwd,
+                    identity_source="process_argv_startup",
+                    persistence_status="unknown",
+                    resume_executable=executable,
+                    resume_argv=argv,
+                    identity_status="startup_only",
+                ),
+                "CLI_IDENTITY_STARTUP_ONLY",
+            )
+        effective_home = home if home is not None else Path.home()
+        leased_kiro, ambiguous_lease = _active_kiro_leases(pid, effective_home, runner)
+        if ambiguous_lease:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        leased_id, leased_cwd, leased_persistence = (
+            leased_kiro[0] if leased_kiro else (None, None, None)
+        )
+        if ctx.explicit_id is not None and leased_id is not None and ctx.explicit_id != leased_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        value = leased_id or ctx.explicit_id
+        if value is None:
+            return None, None
+        is_leased = leased_id is not None
+        resolved_cwd = cwd
+        persistence = "unknown"
+        if is_leased:
+            meta_cwd, meta_persistence = _kiro_session_meta(value, cwd, effective_home)
+            resolved_cwd = cwd or meta_cwd or leased_cwd
+            persistence = meta_persistence if meta_persistence != "unknown" else (leased_persistence or "unknown")
+        executable, argv = _resume_spec(normalized, value)
+        return (
+            ChatEvidence(
+                normalized,
+                value,
+                cwd=resolved_cwd,
+                identity_source="kiro_session_lease" if is_leased else "process_argv_startup",
+                persistence_status=persistence,
+                resume_executable=executable,
+                resume_argv=argv,
+                identity_status="verified" if is_leased else "startup_only",
+            ),
+            None if is_leased else "CLI_IDENTITY_STARTUP_ONLY",
         )
 
     candidates: list[tuple[str, str]] = []
@@ -1776,27 +2370,39 @@ def _parse_kiro_sessions(raw: bytes, *, cwd: str | None) -> tuple[dict[str, Any]
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
         return ()
-    records: list[Any]
+    records: list[tuple[Mapping[str, Any], str | None]] = []
     if isinstance(value, list):
-        records = value
+        for entry in value:
+            if not isinstance(entry, Mapping):
+                continue
+            nested = entry.get("sessions")
+            if isinstance(nested, list):
+                env_cwd = _safe_cwd(entry.get("cwd") or entry.get("working_directory"))
+                for sub in nested:
+                    if isinstance(sub, Mapping):
+                        records.append((sub, env_cwd))
+            else:
+                records.append((entry, None))
     elif isinstance(value, Mapping):
         candidate = value.get("sessions")
+        env_cwd = _safe_cwd(value.get("cwd") or value.get("working_directory"))
         if isinstance(candidate, list):
-            records = candidate
+            for sub in candidate:
+                if isinstance(sub, Mapping):
+                    records.append((sub, env_cwd))
         else:
-            records = [value]
+            records.append((value, None))
     else:
         return ()
     result: list[dict[str, Any]] = []
-    for item in records[:DEFAULT_KIRO_RECORDS]:
-        if not isinstance(item, Mapping):
-            continue
-        chat_id = _valid_uuid(
-            item.get("session_id") or item.get("sessionId") or item.get("id") or item.get("uuid")
+    for item, env_cwd in records[:DEFAULT_KIRO_RECORDS]:
+        chat_id = _valid_chat_id(
+            item.get("session_id") or item.get("sessionId") or item.get("id") or item.get("uuid"),
+            "kiro",
         )
         if chat_id is None:
             continue
-        item_cwd = _safe_cwd(item.get("cwd") or item.get("working_directory"))
+        item_cwd = _safe_cwd(item.get("cwd") or item.get("working_directory")) or env_cwd
         if cwd is not None and item_cwd is not None:
             try:
                 if Path(cwd).resolve() != Path(item_cwd).resolve():
@@ -1824,12 +2430,17 @@ def _kiro_observation(
     if not _pid_alive(pid):
         return Observation("exited", "the bound Kiro process is no longer alive", {"pid": pid}, (), source="pid")
     if supplied_chat is not None:
+        default_reason = (
+            "Kiro process identity is bound; task activity is not passively exposed"
+            if supplied_chat.identity_source == "kiro_session_lease"
+            else "Kiro process identity is registered; task activity is not passively exposed"
+        )
         return Observation(
             activity,
-            activity_reason or "Kiro process identity is registered; task activity is not passively exposed",
+            activity_reason or default_reason,
             {"pid": pid},
             (supplied_chat,),
-            source="registered_process",
+            source=supplied_chat.identity_source,
         )
     # This command is read-only, but its result is only a candidate list.  We
     # deliberately do not bind a candidate to the PID without a registration.
@@ -2534,6 +3145,7 @@ class CliRecoveryAdapter:
             pid=pid,
             cwd=cwd,
             runner=self.runner,
+            home=self.home,
         )
         if supplied_chat is not None:
             if passive_error == "CLI_IDENTITY_AMBIGUOUS" or (

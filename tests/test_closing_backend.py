@@ -957,6 +957,56 @@ class ProcessInspectionTests(unittest.TestCase):
             "agy has no single recoverable foreground chat session",
         )
 
+    def test_diagnostic_preserves_kiro_v3_sess_id_and_lease_source(self):
+        row = make_row()
+        sess_id = "sess_12345678-1234-4234-8234-1234567890ab"
+        probe = {
+            "state": "busy",
+            "reason": "active_job_on_tty",
+            "identity": {"pid": 401, "start": "kiro-start", "tty": "ttys007"},
+            "process": {
+                "available": True,
+                "identity": {"pid": 100, "start": "shell-start", "tty": "ttys007"},
+                "tty": "ttys007",
+                "active_jobs": [
+                    {
+                        "identity": {"pid": 401, "start": "kiro-start", "tty": "ttys007"},
+                        "executable": "kiro-cli",
+                        "foreground": True,
+                    }
+                ],
+                "stopped_jobs": [],
+            },
+            "cli_evidence": {
+                "recognized": True,
+                "cli": "kiro",
+                "identity": {"pid": 401, "start": "kiro-start", "tty": "ttys007"},
+                "activity": "unknown",
+                "source": "kiro_session_lease",
+                "reason": "Kiro process identity is bound; task activity is not passively exposed",
+            },
+            "cli_sessions": [
+                {
+                    "cli": "kiro",
+                    "chat_uuid": sess_id,
+                    "identity_source": "kiro_session_lease",
+                    "identity_status": "verified",
+                    "persistence_status": "saved",
+                }
+            ],
+        }
+        diag = ClosingBackend.diagnostic(row, probe)
+        self.assertTrue(diag["cli"]["recognized"])
+        self.assertEqual(diag["cli"]["name"], "kiro")
+        self.assertEqual(diag["cli"]["identity_source"], "kiro_session_lease")
+        self.assertEqual(diag["cli"]["sessions"][0]["chat_uuid"], sess_id)
+        self.assertEqual(diag["cli"]["sessions"][0]["identity_source"], "kiro_session_lease")
+        self.assertEqual(diag["cli"]["sessions"][0]["persistence_status"], "saved")
+        self.assertEqual(
+            diag["cli"]["activity"]["reason"],
+            "Kiro process identity is bound; task activity is not passively exposed",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

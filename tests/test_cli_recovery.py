@@ -600,6 +600,222 @@ class CliRecoveryTests(unittest.TestCase):
         self.assertEqual(probe_id["cli_sessions"][0]["chat_uuid"], CHAT)
         self.assertEqual(probe_id["cli_sessions"][0]["identity_status"], "startup_only")
 
+    def test_claude_wrapper_settings_file_preserved_while_inline_secrets_redacted(self):
+        transcript = f"/Users/example/.claude/projects/work/{CHAT}.jsonl"
+        settings_path = "/Users/example/source_code/gatewayds.json"
+
+        def runner_open(argv, **_kwargs):
+            if "command=" in argv:
+                return (
+                    f"claude --settings {settings_path} --model deepseek-flash[1m] "
+                    f"--effort max --permission-mode bypassPermissions"
+                ).encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{transcript}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner_open).observe(
+            "s1", cli="claude", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertNotIn("blocked_code", probe)
+        self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+        self.assertEqual(
+            probe["cli_sessions"][0]["resume"],
+            {
+                "executable": "claude",
+                "argv": ["--settings", settings_path, "--resume", CHAT],
+            },
+        )
+
+        # Inline JSON --settings and bare secret tokens must never appear in resume.argv.
+        for unsafe_cmd in (
+            f'claude --settings \'{{"env":{{"ANTHROPIC_AUTH_TOKEN":"sk-secret"}}}}\' --resume {CHAT}',
+            f"claude --settings=secret-token --resume {CHAT}",
+            f"claude --settings ../relative/gatewayds.json --resume {CHAT}",
+        ):
+            def runner_unsafe(argv, _cmd=unsafe_cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                return b""
+
+            unsafe_probe = CliRecoveryAdapter(runner=runner_unsafe).observe(
+                "s1", cli="claude", pid=PID, process_start="start-1"
+            ).as_probe()
+            self.assertEqual(unsafe_probe["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY")
+            self.assertEqual(
+                unsafe_probe["cli_sessions"][0]["resume"],
+                {"executable": "claude", "argv": ["--resume", CHAT]},
+            )
+            serialized = json.dumps(unsafe_probe)
+            self.assertNotIn("sk-secret", serialized)
+            self.assertNotIn("secret-token", serialized)
+
+    def test_kiro_v3_sess_id_lease_process_tree_and_envelope_listing(self):
+        sess_id = f"sess_{CHAT}"
+        other_sess_id = f"sess_{OTHER_CHAT}"
+        bun_pid = PID + 100001
+        node_pid = PID + 100002
+
+        with tempfile.TemporaryDirectory() as home_dir:
+            home = Path(home_dir)
+            lease_dir = home / ".kiro" / "session-leases"
+            lease_dir.mkdir(parents=True)
+            sess_dir = home / ".kiro" / "sessions" / "42996b5f72e29a07" / sess_id
+            sess_dir.mkdir(parents=True)
+            (sess_dir / "session.json").write_text(
+                json.dumps({"id": sess_id, "workspacePaths": ["/tmp/kiro-work"]}),
+                encoding="utf-8",
+            )
+            (sess_dir / "messages.jsonl").write_text('{"role":"user"}\n', encoding="utf-8")
+
+            # Active lease owned by grandchild node worker + stale lease from dead PID.
+            (lease_dir / f"{sess_id}.lease").write_text(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "pid": node_pid,
+                        "parentPid": bun_pid,
+                        "acquiredAt": "2026-12-11T07:39:16.602Z",
+                        "token": "lease-secret-token",
+                        "clientName": "kiro-cli",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (lease_dir / f"{other_sess_id}.lease").write_text(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "pid": 999991,
+                        "parentPid": 999990,
+                        "acquiredAt": "2026-12-06T12:01:47.467Z",
+                        "token": "stale-token",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            ps_tree = (
+                f"{PID} 1 Fri Dec 11 15:39:10 2026 S\n"
+                f"{bun_pid} {PID} Fri Dec 11 15:39:11 2026 S\n"
+                f"{node_pid} {bun_pid} Fri Dec 11 15:39:12 2026 S\n"
+            ).encode()
+
+            def runner(argv, **_kwargs):
+                if "pid=,ppid=,lstart=,state=" in argv:
+                    return ps_tree
+                if "command=" in argv:
+                    # "login" inside prompt after "chat" must not trigger non-chat mode.
+                    return b"kiro-cli -v chat --model claude-sonnet-5.5 --effort high -a --trust-workspace fix login bug"
+                return b""
+
+            probe = CliRecoveryAdapter(home=home, runner=runner).observe(
+                "s1", cli="kiro-cli", pid=PID, process_start="Fri Dec 11 15:39:10 2026"
+            ).as_probe()
+
+            self.assertNotIn("blocked_code", probe)
+            self.assertEqual(probe["cli_sessions"][0]["cli"], "kiro")
+            self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], sess_id)
+            self.assertEqual(probe["cli_sessions"][0]["cwd"], "/tmp/kiro-work")
+            self.assertEqual(probe["cli_sessions"][0]["identity_source"], "kiro_session_lease")
+            self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+            self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "saved")
+            self.assertEqual(
+                probe["cli_sessions"][0]["resume"],
+                {"executable": "kiro-cli", "argv": ["chat", "--resume-id", sess_id]},
+            )
+            self.assertNotIn("lease-secret-token", json.dumps(probe))
+
+            # Conflicting --resume-id vs active lease must fail closed as ambiguous.
+            def conflict_runner(argv, **_kwargs):
+                if "pid=,ppid=,lstart=,state=" in argv:
+                    return ps_tree
+                if "command=" in argv:
+                    return f"kiro-cli chat --resume-id {other_sess_id}".encode()
+                return b""
+
+            conflict = CliRecoveryAdapter(home=home, runner=conflict_runner).observe(
+                "s1", cli="kiro-cli", pid=PID, process_start="Fri Dec 11 15:39:10 2026"
+            ).as_probe()
+            self.assertEqual(conflict["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+            self.assertEqual(conflict["cli_sessions"], [])
+
+            # Non-chat commands/flags and --cloud skip local lease binding.
+            for non_chat_cmd in (
+                "kiro-cli chat --list-models",
+                "kiro-cli chat --list-sessions --format json",
+                "kiro-cli mcp list",
+                "kiro-cli login",
+                "kiro-cli -V",
+            ):
+                def nc_runner(argv, _cmd=non_chat_cmd, **_kwargs):
+                    if "pid=,ppid=,lstart=,state=" in argv:
+                        return ps_tree
+                    if "command=" in argv:
+                        return _cmd.encode()
+                    return b""
+
+                nc_probe = CliRecoveryAdapter(home=home, runner=nc_runner).observe(
+                    "s1", cli="kiro-cli", pid=PID, process_start="Fri Dec 11 15:39:10 2026"
+                ).as_probe()
+                self.assertEqual(nc_probe["blocked_code"], "CLI_IDENTITY_MISSING", msg=non_chat_cmd)
+                self.assertEqual(nc_probe["cli_sessions"], [], msg=non_chat_cmd)
+
+            def cloud_runner(argv, **_kwargs):
+                if "pid=,ppid=,lstart=,state=" in argv:
+                    return ps_tree
+                if "command=" in argv:
+                    return f"kiro-cli chat --cloud --resume-id {sess_id}".encode()
+                return b""
+
+            cloud_probe = CliRecoveryAdapter(home=home, runner=cloud_runner).observe(
+                "s1", cli="kiro-cli", pid=PID, process_start="Fri Dec 11 15:39:10 2026"
+            ).as_probe()
+            self.assertEqual(cloud_probe["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY")
+            self.assertEqual(cloud_probe["cli_sessions"][0]["chat_uuid"], sess_id)
+
+            # Stale lease with recycled PID (acquired hours before process lstart) is rejected,
+            # while V3 envelope --list-sessions output parses sess_<uuid> candidates read-only.
+            (lease_dir / f"{sess_id}.lease").write_text(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "pid": node_pid,
+                        "parentPid": bun_pid,
+                        "acquiredAt": "2026-12-01T00:00:00.000Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            def envelope_runner(argv, **_kwargs):
+                if "pid=,ppid=,lstart=,state=" in argv:
+                    return ps_tree
+                if "--list-sessions" in argv:
+                    return json.dumps(
+                        [
+                            {
+                                "cwd": "/tmp/kiro-work",
+                                "sessions": [
+                                    {"sessionId": sess_id, "source": "v3", "status": "in_progress"}
+                                ],
+                                "complete": True,
+                            }
+                        ]
+                    ).encode()
+                return b""
+
+            unleased_probe = CliRecoveryAdapter(home=home, runner=envelope_runner).observe(
+                "s1",
+                cli="kiro-cli",
+                pid=PID,
+                cwd="/tmp/kiro-work",
+                process_start="Fri Dec 11 15:39:10 2026",
+            ).as_probe()
+            self.assertEqual(unleased_probe["blocked_code"], "CLI_IDENTITY_MISSING")
+            self.assertEqual(unleased_probe["identity_source"], "kiro_session_list")
+            self.assertIn("1 saved session(s) report in_progress", unleased_probe["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

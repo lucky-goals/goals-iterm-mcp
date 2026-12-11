@@ -775,6 +775,250 @@ class CliRecoveryLifecycleTests(unittest.TestCase):
             acp_kill.assert_not_called()
             self.assertEqual(acp_iterm.closed, [])
 
+    def test_kiro_v3_and_claude_wrapper_close_service_end_to_end_receipts(self):
+        sess_id = f"sess_{CHAT}"
+        bun_pid = PID + 200001
+        node_pid = PID + 200002
+        shell_start = "Mon Oct 20 09:59:00 2026"
+        bun_start = "Mon Oct 20 10:00:01 2026"
+        node_start = "Mon Oct 20 10:00:02 2026"
+
+        class NativeSession:
+            def __init__(self, owner):
+                self.owner = owner
+
+            async def async_close(self, *, force=False):
+                self.owner.closed.append(("session", "s1", force))
+                self.owner.rows.clear()
+
+        class FakeIterm:
+            def __init__(self):
+                self.native = NativeSession(self)
+                self.rows = [
+                    {
+                        "session_id": "s1",
+                        "window_id": "w1",
+                        "tab_id": "t1",
+                        "name": "peach",
+                        "target": {"session_id": "s1", "session_epoch": "e1", "broker_epoch": "b1"},
+                        "_session": self.native,
+                    }
+                ]
+                self.closed = []
+
+            async def list_sessions(self):
+                return [dict(item) for item in self.rows]
+
+        kiro_snapshot = {
+            "available": True,
+            "identity": {"pid": 100, "start": shell_start, "tty": "ttys006"},
+            "tty": "ttys006",
+            "active_jobs": [
+                {
+                    "pid": PID,
+                    "ppid": 100,
+                    "executable": "kiro-cli",
+                    "foreground": True,
+                    "identity": {"pid": PID, "start": START, "tty": "ttys006"},
+                },
+                {
+                    "pid": bun_pid,
+                    "ppid": PID,
+                    "executable": "bun",
+                    "foreground": True,
+                    "identity": {"pid": bun_pid, "start": bun_start, "tty": "ttys006"},
+                },
+                {
+                    "pid": node_pid,
+                    "ppid": bun_pid,
+                    "executable": "node",
+                    "foreground": True,
+                    "identity": {"pid": node_pid, "start": node_start, "tty": "ttys006"},
+                },
+            ],
+            "stopped_jobs": [],
+        }
+
+        class FakeProcessProvider:
+            def __init__(self, snapshot):
+                self.snapshot = snapshot
+                self.exited = False
+
+            def __call__(self, _row):
+                if self.exited:
+                    return {
+                        "available": True,
+                        "identity": {"pid": 100, "start": shell_start, "tty": "ttys006"},
+                        "tty": "ttys006",
+                        "active_jobs": [],
+                        "stopped_jobs": [],
+                    }
+                return dict(self.snapshot)
+
+            def verify_interrupt(self, identity, row=None, probe=None):
+                self.exited = True
+                return {"verified": True, "complete": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            lease_dir = home / ".kiro" / "session-leases"
+            lease_dir.mkdir(parents=True)
+            sess_dir = home / ".kiro" / "sessions" / "bucket1" / sess_id
+            sess_dir.mkdir(parents=True)
+            (sess_dir / "session.json").write_text(
+                json.dumps({"id": sess_id, "workspacePaths": ["/tmp/ola"]}),
+                encoding="utf-8",
+            )
+            (sess_dir / "messages.jsonl").write_text('{"role":"user"}\n', encoding="utf-8")
+            (lease_dir / f"{sess_id}.lease").write_text(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "pid": node_pid,
+                        "parentPid": bun_pid,
+                        "acquiredAt": "2026-10-20T10:00:05.000Z",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            starts = {
+                100: shell_start,
+                PID: START,
+                bun_pid: bun_start,
+                node_pid: node_start,
+            }
+            ps_tree = (
+                f"100 1 {shell_start} S\n"
+                f"{PID} 100 {START} S\n"
+                f"{bun_pid} {PID} {bun_start} S\n"
+                f"{node_pid} {bun_pid} {node_start} S\n"
+            ).encode()
+
+            def kiro_runner(argv, **_kwargs):
+                if "pid=,ppid=,lstart=,state=" in argv:
+                    return ps_tree
+                if "pid=,lstart=,state=" in argv:
+                    target_pid = int(argv[argv.index("-p") + 1])
+                    if target_pid in starts:
+                        return f"{target_pid} {starts[target_pid]} S".encode()
+                if "comm=" in argv:
+                    return b"kiro-cli"
+                if "command=" in argv:
+                    return b"kiro-cli chat --model claude-sonnet-5.5 --effort high -a --trust-workspace"
+                return b""
+
+            iterm = FakeIterm()
+            fake_proc = FakeProcessProvider(kiro_snapshot)
+            backend = ClosingBackend(
+                iterm,
+                prompt_reader=lambda _row: (
+                    {
+                        "available": True,
+                        "state": "EDITING",
+                        "command_range": ({"x": 0, "y": 0}, {"x": 0, "y": 0}),
+                    }
+                    if fake_proc.exited
+                    else {"available": False, "state": "unknown"}
+                ),
+                process_provider=fake_proc,
+                cli_adapter=CliRecoveryAdapter(home=home, runner=kiro_runner),
+            )
+            store = RecoveryStore(home / "recovery")
+            with (
+                mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+                mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as kill,
+            ):
+                result = asyncio.run(
+                    CloseService(backend, store=store).run("session", session_id="s1", force=True)
+                )
+
+            self.assertEqual(result["status"], "closed")
+            self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+            chat_rec = result["closed_sessions"][0]["cli_sessions"][0]
+            self.assertEqual(chat_rec["cli"], "kiro")
+            self.assertEqual(chat_rec["chat_uuid"], sess_id)
+            self.assertEqual(
+                chat_rec["resume"],
+                {"executable": "kiro-cli", "argv": ["chat", "--resume-id", sess_id]},
+            )
+
+            # Claude wrapper (ccds -> claude --settings /abs/gatewayds.json) receipt preserves --settings.
+            settings_path = str(home / "gatewayds.json")
+            Path(settings_path).write_text("{}", encoding="utf-8")
+            transcript = str(home / ".claude" / "projects" / "ola" / f"{CHAT}.jsonl")
+            Path(transcript).parent.mkdir(parents=True)
+            Path(transcript).write_text('{"type":"user"}\n', encoding="utf-8")
+
+            claude_snapshot = {
+                "available": True,
+                "identity": {"pid": 100, "start": shell_start, "tty": "ttys006"},
+                "tty": "ttys006",
+                "active_jobs": [
+                    {
+                        "pid": PID,
+                        "ppid": 100,
+                        "executable": "claude",
+                        "foreground": True,
+                        "identity": {"pid": PID, "start": START, "tty": "ttys006"},
+                    }
+                ],
+                "stopped_jobs": [],
+            }
+
+            class ScopedClaudeRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "pid=,lstart=,state=" in argv:
+                        target_pid = int(argv[argv.index("-p") + 1])
+                        if target_pid == 100:
+                            return f"100 {shell_start} S".encode()
+                    return super().__call__(argv, **kwargs)
+
+            claude_iterm = FakeIterm()
+            claude_proc = FakeProcessProvider(claude_snapshot)
+            claude_backend = ClosingBackend(
+                claude_iterm,
+                prompt_reader=lambda _row: (
+                    {
+                        "available": True,
+                        "state": "EDITING",
+                        "command_range": ({"x": 0, "y": 0}, {"x": 0, "y": 0}),
+                    }
+                    if claude_proc.exited
+                    else {"available": False, "state": "unknown"}
+                ),
+                process_provider=claude_proc,
+                cli_adapter=CliRecoveryAdapter(
+                    home=home,
+                    runner=ScopedClaudeRunner(
+                        opened=transcript,
+                        executable="claude",
+                        command=f"claude --settings {settings_path} --model deepseek-flash[1m] --effort max",
+                    ),
+                ),
+            )
+            with (
+                mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+                mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery.os.kill"),
+            ):
+                claude_res = asyncio.run(
+                    CloseService(claude_backend, store=store).run("session", session_id="s1", force=True)
+                )
+
+            self.assertEqual(claude_res["status"], "closed")
+            claude_rec = claude_res["closed_sessions"][0]["cli_sessions"][0]
+            self.assertEqual(
+                claude_rec["resume"],
+                {
+                    "executable": "claude",
+                    "argv": ["--settings", settings_path, "--resume", CHAT],
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
