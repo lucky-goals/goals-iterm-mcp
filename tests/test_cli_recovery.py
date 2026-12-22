@@ -817,6 +817,188 @@ class CliRecoveryTests(unittest.TestCase):
             self.assertEqual(unleased_probe["identity_source"], "kiro_session_list")
             self.assertIn("1 saved session(s) report in_progress", unleased_probe["reason"])
 
+    def test_grok_normalization_and_unregistered_without_open_files_is_blocked(self):
+        for name in ("grok", "grok.exe", "/Users/example/.local/bin/grok", "/Users/example/.grok/bin/grok", "grok-cli"):
+            self.assertEqual(normalize_cli(name), "grok")
+        for non_cli in ("grok-desktop", "grok-helper"):
+            self.assertIsNone(normalize_cli(non_cli))
+
+        adapter = CliRecoveryAdapter(runner=lambda _argv, **_kwargs: b"")
+        probe = adapter.observe("s1", cli="grok", pid=PID, process_start="start-1").as_probe()
+        self.assertEqual(probe["cli_sessions"], [])
+        self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING")
+        self.assertEqual(probe["identity_source"], "grok_pid")
+
+    def test_grok_explicit_resume_and_session_id_argv_is_startup_only_and_redacted(self):
+        for cmd in (
+            f"/Users/example/.grok/bin/grok -m grok-4.6 --effort high --resume {CHAT} --api-key secret-xai-key",
+            f"grok --resume={CHAT}",
+            f"grok -r {CHAT}",
+            f"grok --session-id {CHAT}",
+            f"grok --session-id={CHAT}",
+            f"grok -s {CHAT} -m grok-4.6 -p '检查 src/ 目录下的内存泄漏风险'",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="grok", pid=PID, process_start="start-1"
+            ).as_probe()
+
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY", msg=cmd)
+            self.assertEqual(probe["cli_sessions"][0]["cli"], "grok", msg=cmd)
+            self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT, msg=cmd)
+            self.assertEqual(
+                probe["cli_sessions"][0]["resume"],
+                {"executable": "grok", "argv": ["--resume", CHAT]},
+                msg=cmd,
+            )
+            self.assertNotIn("secret-xai-key", json.dumps(probe))
+
+        # Bare --resume before another flag must not consume the following flag or fail.
+        def bare_resume_runner(argv, **_kwargs):
+            if "command=" in argv:
+                return b"grok --resume -m grok-4.6 --effort high"
+            return b""
+
+        bare_probe = CliRecoveryAdapter(runner=bare_resume_runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(bare_probe["blocked_code"], "CLI_IDENTITY_MISSING")
+        self.assertEqual(bare_probe["cli_sessions"], [])
+
+    def test_grok_conflicting_argv_ids_and_fork_session_semantics(self):
+        for cmd in (
+            f"grok --resume {CHAT} --resume {OTHER_CHAT}",
+            f"grok --session-id {CHAT} -r {OTHER_CHAT}",
+            f"grok -s {CHAT} --resume={OTHER_CHAT}",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="grok", pid=PID, process_start="start-1"
+            ).as_probe()
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_AMBIGUOUS", msg=cmd)
+            self.assertEqual(probe["cli_sessions"], [], msg=cmd)
+
+        # --fork-session branches into a new session UUID; parent --resume ID must not conflict with it.
+        forked_updates = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{OTHER_CHAT}/updates.jsonl"
+
+        def fork_runner(argv, **_kwargs):
+            if "command=" in argv:
+                return f"grok --resume {CHAT} --fork-session -m grok-4.6".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{forked_updates}\n".encode()
+            return b""
+
+        fork_probe = CliRecoveryAdapter(runner=fork_runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertNotIn("blocked_code", fork_probe)
+        self.assertEqual(fork_probe["cli_sessions"][0]["chat_uuid"], OTHER_CHAT)
+        self.assertEqual(fork_probe["cli_sessions"][0]["identity_status"], "verified")
+
+    def test_grok_open_session_binding_print_mode_and_ignores_search_sqlite(self):
+        search_db = "/Users/example/.grok/sessions/session_search.sqlite"
+        updates = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{CHAT}/updates.jsonl"
+        subagent_meta = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{CHAT}/subagents/{OTHER_CHAT}/updates.jsonl"
+
+        def runner(argv, **_kwargs):
+            if "command=" in argv:
+                # Non-chat words ("models", "login") inside -p prompt must not trigger non-chat mode.
+                return b"grok -v -m grok-4.6 -p models login check src/ memory leak --output-format json"
+            if "-Fn" in argv:
+                return f"p{PID}\nn{search_db}\nn{subagent_meta}\nn{updates}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+
+        self.assertNotIn("blocked_code", probe)
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["identity_source"], "process_open_file")
+        self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+        self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "saved")
+        self.assertEqual(
+            probe["cli_sessions"][0]["resume"],
+            {"executable": "grok", "argv": ["--resume", CHAT]},
+        )
+
+    def test_grok_argv_conflict_with_open_session_is_ambiguous(self):
+        updates = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{OTHER_CHAT}/updates.jsonl"
+
+        def runner(argv, **_kwargs):
+            if "command=" in argv:
+                return f"grok --resume {CHAT}".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{updates}\n".encode()
+            return b""
+
+        probe = CliRecoveryAdapter(runner=runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+        self.assertEqual(probe["cli_sessions"], [])
+
+    def test_grok_non_chat_subcommands_and_no_persist_refuse_single_session_claim(self):
+        updates = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{CHAT}/updates.jsonl"
+        for cmd in (
+            "grok models",
+            "grok sessions list",
+            "grok agent stdio",
+            "grok mcp list",
+            "grok login",
+            "grok worktree list",
+            "grok -V",
+            "grok --version",
+            "grok --help",
+        ):
+            def runner(argv, _cmd=cmd, **_kwargs):
+                if "command=" in argv:
+                    return _cmd.encode()
+                if "-Fn" in argv:
+                    return f"p{PID}\nn{updates}\n".encode()
+                return b""
+
+            probe = CliRecoveryAdapter(runner=runner).observe(
+                "s1", cli="grok", pid=PID, process_start="start-1"
+            ).as_probe()
+            self.assertEqual(probe["blocked_code"], "CLI_IDENTITY_MISSING", msg=cmd)
+            self.assertEqual(probe["cli_sessions"], [], msg=cmd)
+
+        def no_persist_runner(argv, **_kwargs):
+            if "command=" in argv:
+                return b"grok --no-persist -m grok-4.6 --effort high"
+            if "-Fn" in argv:
+                return f"p{PID}\nn{updates}\n".encode()
+            return b""
+
+        np_probe = CliRecoveryAdapter(runner=no_persist_runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(np_probe["blocked_code"], "CLI_IDENTITY_MISSING")
+        self.assertEqual(np_probe["cli_sessions"], [])
+
+        def no_persist_with_id_runner(argv, **_kwargs):
+            if "command=" in argv:
+                return f"grok --no-persist --resume {CHAT}".encode()
+            if "-Fn" in argv:
+                return f"p{PID}\nn{updates}\n".encode()
+            return b""
+
+        np_id_probe = CliRecoveryAdapter(runner=no_persist_with_id_runner).observe(
+            "s1", cli="grok", pid=PID, process_start="start-1"
+        ).as_probe()
+        self.assertEqual(np_id_probe["blocked_code"], "CLI_IDENTITY_STARTUP_ONLY")
+        self.assertEqual(np_id_probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(np_id_probe["cli_sessions"][0]["identity_status"], "startup_only")
+
 
 if __name__ == "__main__":
     unittest.main()

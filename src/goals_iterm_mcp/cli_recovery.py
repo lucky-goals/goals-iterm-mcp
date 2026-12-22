@@ -18,7 +18,13 @@ process.
 The adapter is intentionally conservative.  Claude Code and Codex identify a
 current session only from a process-opened transcript/rollout (or a verified
 registration), while preserving safe ``--settings <path.json>`` gateway wrapper
-files in Claude recovery specs.  Kiro V3 identifies an active ``sess_<uuid>``
+files in Claude recovery specs.  Grok CLI (``grok``) identifies an active local
+session only from a process-opened lock/stream/metadata file under
+``.grok/sessions/<encoded-cwd>/<uuid>/`` (ignoring ``subagents/`` handles and
+``session_search.sqlite``), while argv ``--resume``/``--session-id`` stays
+``startup_only``, ``--fork-session`` does not bind the parent ``--resume`` ID,
+``--no-persist`` skips local storage binding, and non-chat subcommands stay
+unverified.  Kiro V3 identifies an active ``sess_<uuid>``
 session from a ``~/.kiro/session-leases/<sess_id>.lease`` file bound to the
 live Kiro process tree; unleased Kiro runs and ``--list-sessions`` candidates
 stay unverified.  Cursor Agent accepts a conversation id only from a log file
@@ -43,8 +49,65 @@ from typing import Any, Literal
 import uuid
 
 
-SUPPORTED_CLIS = frozenset({"agy", "claude", "codex", "cursor", "dsh", "dsh-tui", "kiro"})
+SUPPORTED_CLIS = frozenset({"agy", "claude", "codex", "cursor", "dsh", "dsh-tui", "grok", "kiro"})
 _DSH_CLIS = frozenset({"dsh", "dsh-tui"})
+_GROK_NON_CHAT_MODES = frozenset(
+    {
+        "agent",
+        "completions",
+        "dashboard",
+        "export",
+        "help",
+        "import",
+        "inspect",
+        "login",
+        "logout",
+        "mcp",
+        "models",
+        "plugin",
+        "plugins",
+        "sessions",
+        "update",
+        "version",
+        "worktree",
+    }
+)
+_GROK_NON_CHAT_FLAGS = frozenset({"-h", "--help", "--version"})
+_GROK_RESUME_FLAGS = frozenset({"--resume", "-r"})
+_GROK_SESSION_ID_FLAGS = frozenset({"--session-id", "-s"})
+_GROK_PRINT_FLAGS = frozenset({"-p", "--print", "--prompt", "--single"})
+_GROK_VALUE_FLAGS = frozenset(
+    {
+        "--add-dir",
+        "--allow",
+        "--api-key",
+        "--append-system-prompt",
+        "--config",
+        "-d",
+        "--cwd",
+        "--deny",
+        "--effort",
+        "-m",
+        "--max-turns",
+        "--model",
+        "--output-format",
+        "-p",
+        "--permission-mode",
+        "--print",
+        "--prompt",
+        "--reasoning-effort",
+        "--ref",
+        "--sandbox",
+        "--settings",
+        "--single",
+        "--system-prompt",
+    }
+)
+_GROK_LOCK_FILENAMES = frozenset({"session.lock", "updates.jsonl.lock", ".lock", ".lock.json"})
+_GROK_STREAM_FILENAMES = frozenset(
+    {"updates.jsonl", "chat_history.jsonl", "hunk_records.jsonl", "rewind_points.jsonl"}
+)
+_GROK_META_FILENAMES = frozenset({"summary.json", "signals.json", "plan.json"})
 _AGY_NON_CHAT_MODES = frozenset(
     {
         "acp",
@@ -255,6 +318,7 @@ DEFAULT_KIRO_OUTPUT_BYTES = 512 * 1024
 DEFAULT_KIRO_RECORDS = 2048
 DEFAULT_KIRO_LEASE_BYTES = 16 * 1024
 DEFAULT_KIRO_SESSION_META_BYTES = 64 * 1024
+DEFAULT_GROK_SUMMARY_BYTES = 64 * 1024
 DEFAULT_DSH_HEADER_BYTES = 16 * 1024
 DEFAULT_PROCESS_ARG_BYTES = 64 * 1024
 
@@ -321,6 +385,8 @@ def normalize_cli(value: Any) -> str | None:
         "dst.cmd",
     }:
         return "dsh-tui"
+    if name in {"grok", "grok.exe", "grok-cli", "grok-cli.exe"}:
+        return "grok"
     if name in {"kiro", "kiro.exe", "kiro-cli", "kiro-cli.exe"}:
         return "kiro"
     return None
@@ -338,7 +404,7 @@ def _valid_uuid(value: Any) -> str | None:
 def _valid_chat_id(value: Any, cli: str | None = None) -> str | None:
     """Validate a CLI chat identifier.
 
-    Claude, Codex, Cursor, and Agy strictly require canonical UUIDs.  Kiro
+    Claude, Codex, Cursor, Agy, and Grok strictly require canonical UUIDs.  Kiro
     accepts canonical UUIDs (V1/V2) and ``sess_<uuid>`` identifiers (V3).
     ``dsh`` and ``dsh-tui`` also allow ``session-<uuid>`` and bounded
     filesystem-safe custom session IDs.
@@ -1315,6 +1381,105 @@ def _kiro_command_context(
     return _parse_kiro_command_context(_process_command_raw(pid, runner))
 
 
+@dataclass(frozen=True, slots=True)
+class _GrokCommandContext:
+    explicit_id: str | None = None
+    ambiguous_id: bool = False
+    non_chat_mode: bool = False
+    print_mode: bool = False
+    fork_session: bool = False
+    uses_local_storage: bool = True
+
+
+def _parse_grok_command_context(raw: bytes | None) -> _GrokCommandContext:
+    if not raw:
+        return _GrokCommandContext()
+    text = raw[:DEFAULT_PROCESS_ARG_BYTES].decode("utf-8", errors="replace").strip()
+    if not text:
+        return _GrokCommandContext()
+    tokens = _split_command_tokens(text)
+    args = tokens[1:]
+
+    resume_ids: list[str] = []
+    session_ids: list[str] = []
+    non_chat_mode = False
+    print_mode = False
+    seen_prompt_flag = False
+    fork_session = False
+    uses_local_storage = True
+    seen_positional = False
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok.startswith("-"):
+            flag, sep, val = tok.partition("=")
+            lower_flag = flag.casefold()
+            # Match clap conventions: ``-V`` is ``--version`` while ``-v`` may be verbose.
+            if flag == "-V" or lower_flag in _GROK_NON_CHAT_FLAGS:
+                non_chat_mode = True
+            elif lower_flag in _GROK_RESUME_FLAGS:
+                candidate = val if sep else None
+                if not sep and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    candidate = args[i + 1]
+                    i += 1
+                cid = _valid_uuid(candidate)
+                if cid is not None and cid not in resume_ids:
+                    resume_ids.append(cid)
+            elif lower_flag in _GROK_SESSION_ID_FLAGS:
+                candidate = val if sep else None
+                if not sep and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    candidate = args[i + 1]
+                    i += 1
+                cid = _valid_uuid(candidate)
+                if cid is not None and cid not in session_ids:
+                    session_ids.append(cid)
+            elif lower_flag == "--fork-session":
+                if not sep or val.casefold() not in {"false", "0"}:
+                    fork_session = True
+            elif lower_flag == "--no-persist":
+                if not sep or val.casefold() not in {"false", "0"}:
+                    uses_local_storage = False
+            elif lower_flag in _GROK_PRINT_FLAGS:
+                print_mode = True
+                seen_prompt_flag = True
+                if not sep and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    i += 1
+            elif lower_flag in {"-w", "--worktree"}:
+                if not sep and i + 1 < len(args) and not args[i + 1].startswith("-"):
+                    i += 1
+            elif not sep and lower_flag in _GROK_VALUE_FLAGS:
+                if i + 1 < len(args):
+                    i += 1
+            i += 1
+            continue
+
+        if not seen_positional and not seen_prompt_flag:
+            seen_positional = True
+            if tok.casefold() in _GROK_NON_CHAT_MODES:
+                non_chat_mode = True
+        i += 1
+
+    effective_ids = list(session_ids) if fork_session else list(dict.fromkeys([*session_ids, *resume_ids]))
+    return _GrokCommandContext(
+        explicit_id=effective_ids[0] if len(effective_ids) == 1 else None,
+        ambiguous_id=len(effective_ids) > 1,
+        non_chat_mode=non_chat_mode,
+        print_mode=print_mode,
+        fork_session=fork_session,
+        uses_local_storage=uses_local_storage,
+    )
+
+
+def _grok_command_context(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> _GrokCommandContext:
+    return _parse_grok_command_context(_process_command_raw(pid, runner))
+
+
 def _process_command_uuid(
     pid: int,
     cli: str,
@@ -1341,6 +1506,9 @@ def _process_command_uuid(
     if normalized == "claude":
         ctx = _parse_claude_command_context(raw)
         return None if ctx.ambiguous_id else ctx.explicit_id
+    if normalized == "grok":
+        ctx = _parse_grok_command_context(raw)
+        return None if (ctx.ambiguous_id or ctx.non_chat_mode) else ctx.explicit_id
     if normalized == "kiro":
         ctx = _parse_kiro_command_context(raw)
         return None if (ctx.ambiguous_id or ctx.non_chat_mode) else ctx.explicit_id
@@ -1658,6 +1826,116 @@ def _opened_agy_sessions(
     return (), False
 
 
+def _classify_grok_session_path(path: Path) -> tuple[str, str, Path] | None:
+    """Classify a process-opened file inside ``.grok/sessions/<proj>/<uuid>/``."""
+
+    name = path.name
+    if name in _GROK_LOCK_FILENAMES or name.endswith(".lock"):
+        tier = "lock"
+    elif name in _GROK_STREAM_FILENAMES:
+        tier = "stream"
+    elif name in _GROK_META_FILENAMES:
+        tier = "meta"
+    else:
+        return None
+
+    session_dir = path.parent
+    project_dir = session_dir.parent
+    sessions_dir = project_dir.parent
+    if sessions_dir.name != "sessions":
+        return None
+    session_uuid = _valid_uuid(session_dir.name)
+    if session_uuid is None:
+        return None
+    if (
+        ".grok" not in sessions_dir.parts
+        and sessions_dir.parent.name.casefold() not in {".grok", "grok"}
+        and not project_dir.name.casefold().startswith("%2f")
+    ):
+        return None
+    return tier, session_uuid, session_dir
+
+
+def _grok_summary_is_subagent(session_dir: Path) -> bool:
+    """Read only safe subagent-classification flags from ``summary.json``."""
+
+    summary_path = session_dir / "summary.json"
+    try:
+        if summary_path.is_symlink() or not summary_path.is_file():
+            return False
+        if summary_path.stat().st_size > DEFAULT_GROK_SUMMARY_BYTES:
+            return False
+        payload = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("isSubagent") is True or payload.get("is_subagent") is True:
+        return True
+    for key in ("origin", "kind", "role"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.casefold() == "subagent":
+            return True
+    return False
+
+
+def _grok_session_persistence(session_dir: Path) -> str:
+    """Check Grok session transcript presence by file size without reading bodies."""
+
+    try:
+        if session_dir.is_symlink():
+            return "unknown"
+        if not session_dir.is_dir():
+            return "saved"
+        for filename in ("updates.jsonl", "chat_history.jsonl"):
+            candidate = session_dir / filename
+            if not candidate.is_symlink() and candidate.is_file() and candidate.stat().st_size > 0:
+                return "saved"
+        return "empty"
+    except OSError:
+        return "unknown"
+
+
+def _opened_grok_sessions(
+    pid: int,
+    runner: Callable[..., bytes],
+) -> tuple[tuple[tuple[str, str], ...], bool]:
+    """Extract Grok CLI session UUIDs from process-opened session files.
+
+    Prefers open session lock files, then active JSONL transcript streams
+    (``updates.jsonl`` / ``chat_history.jsonl``), then session metadata files
+    (``summary.json`` / ``signals.json`` / ``plan.json``).  Automatically
+    ignores ``session_search.sqlite``, ``subagents/`` child paths, and
+    subagent-tagged sessions while failing closed on multiple root sessions.
+    """
+
+    tiers: dict[str, dict[str, Path]] = {"lock": {}, "stream": {}, "meta": {}}
+    for candidate in _opened_paths(pid, runner):
+        found = _classify_grok_session_path(candidate)
+        if found is None:
+            continue
+        tier, session_uuid, session_dir = found
+        tiers[tier].setdefault(session_uuid, session_dir)
+
+    for tier_name in ("lock", "stream", "meta"):
+        bucket = tiers[tier_name]
+        if not bucket:
+            continue
+        filtered = {
+            cid: sdir
+            for cid, sdir in bucket.items()
+            if not _grok_summary_is_subagent(sdir)
+        }
+        if not filtered:
+            continue
+        if len(filtered) > 1:
+            return (), True
+        cid, sdir = next(iter(filtered.items()))
+        return ((cid, _grok_session_persistence(sdir)),), False
+
+    return (), False
+
+
 def _resume_spec(cli: str, chat_uuid: str) -> tuple[str, tuple[str, ...]]:
     return {
         "agy": ("agy", ("--conversation", chat_uuid)),
@@ -1666,6 +1944,7 @@ def _resume_spec(cli: str, chat_uuid: str) -> tuple[str, tuple[str, ...]]:
         "cursor": ("cursor-agent", ("--resume", chat_uuid)),
         "dsh": ("dsh", ("headless", "--session-id", chat_uuid)),
         "dsh-tui": ("dsh-tui", ("--resume", chat_uuid)),
+        "grok": ("grok", ("--resume", chat_uuid)),
         "kiro": ("kiro-cli", ("chat", "--resume-id", chat_uuid)),
     }[cli]
 
@@ -2081,6 +2360,53 @@ def _passive_process_chat(
                 cwd=cwd,
                 identity_source="process_open_file" if is_opened else "process_argv_startup",
                 persistence_status="saved" if is_opened else "unknown",
+                resume_executable=executable,
+                resume_argv=argv,
+                identity_status="verified" if is_opened else "startup_only",
+            ),
+            None if is_opened else "CLI_IDENTITY_STARTUP_ONLY",
+        )
+    if normalized == "grok":
+        ctx = _grok_command_context(pid, runner)
+        if ctx.non_chat_mode:
+            return None, "CLI_IDENTITY_MISSING"
+        if ctx.ambiguous_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        if not ctx.uses_local_storage:
+            if ctx.explicit_id is None:
+                return None, "CLI_IDENTITY_MISSING"
+            executable, argv = _resume_spec(normalized, ctx.explicit_id)
+            return (
+                ChatEvidence(
+                    normalized,
+                    ctx.explicit_id,
+                    cwd=cwd,
+                    identity_source="process_argv_startup",
+                    persistence_status="unknown",
+                    resume_executable=executable,
+                    resume_argv=argv,
+                    identity_status="startup_only",
+                ),
+                "CLI_IDENTITY_STARTUP_ONLY",
+            )
+        opened_grok, ambiguous_open = _opened_grok_sessions(pid, runner)
+        if ambiguous_open:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        opened_id, opened_persistence = opened_grok[0] if opened_grok else (None, None)
+        if ctx.explicit_id is not None and opened_id is not None and ctx.explicit_id != opened_id:
+            return None, "CLI_IDENTITY_AMBIGUOUS"
+        value = opened_id or ctx.explicit_id
+        if value is None:
+            return None, None
+        executable, argv = _resume_spec(normalized, value)
+        is_opened = opened_id is not None
+        return (
+            ChatEvidence(
+                normalized,
+                value,
+                cwd=cwd,
+                identity_source="process_open_file" if is_opened else "process_argv_startup",
+                persistence_status=opened_persistence if is_opened else "unknown",
                 resume_executable=executable,
                 resume_argv=argv,
                 identity_status="verified" if is_opened else "startup_only",
@@ -3180,7 +3506,7 @@ class CliRecoveryAdapter:
                 # switch in the same PID must not inherit the old UUID.
         elif passive_chat is not None:
             supplied_chat = passive_chat
-        if normalized_cli in {"agy", "claude", "codex", "dsh", "dsh-tui", "kiro"} and passive_error is not None:
+        if normalized_cli in {"agy", "claude", "codex", "dsh", "dsh-tui", "grok", "kiro"} and passive_error is not None:
             if passive_error == "CLI_IDENTITY_AMBIGUOUS":
                 passive_reason = "multiple process-bound chat UUIDs were observed"
                 passive_gap = "multiple process-bound chat UUIDs were observed"

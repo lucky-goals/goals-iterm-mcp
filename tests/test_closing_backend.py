@@ -1007,6 +1007,74 @@ class ProcessInspectionTests(unittest.TestCase):
             "Kiro process identity is bound; task activity is not passively exposed",
         )
 
+    def test_diagnostic_preserves_grok_session_and_missing_reason(self):
+        row = make_row()
+        chat_id = "01950a2c-7b4d-7e20-8a11-1234567890ab"
+        verified_probe = {
+            "state": "busy",
+            "reason": "active_job_on_tty",
+            "identity": {"pid": 501, "start": "grok-start", "tty": "ttys008"},
+            "process": {
+                "available": True,
+                "identity": {"pid": 100, "start": "shell-start", "tty": "ttys008"},
+                "tty": "ttys008",
+                "active_jobs": [
+                    {
+                        "identity": {"pid": 501, "start": "grok-start", "tty": "ttys008"},
+                        "executable": "grok",
+                        "foreground": True,
+                    }
+                ],
+                "stopped_jobs": [],
+            },
+            "cli_evidence": {
+                "recognized": True,
+                "cli": "grok",
+                "identity": {"pid": 501, "start": "grok-start", "tty": "ttys008"},
+                "activity": "unknown",
+                "source": "process_open_file",
+                "reason": "CLI provider exposes no current task lifecycle evidence",
+            },
+            "cli_sessions": [
+                {
+                    "cli": "grok",
+                    "chat_uuid": chat_id,
+                    "identity_source": "process_open_file",
+                    "identity_status": "verified",
+                    "persistence_status": "saved",
+                }
+            ],
+        }
+        diag = ClosingBackend.diagnostic(row, verified_probe)
+        self.assertTrue(diag["cli"]["recognized"])
+        self.assertEqual(diag["cli"]["name"], "grok")
+        self.assertEqual(diag["cli"]["sessions"][0]["chat_uuid"], chat_id)
+        self.assertEqual(diag["cli"]["sessions"][0]["persistence_status"], "saved")
+        self.assertEqual(diag["close_readiness"]["status"], "blocked")
+
+        missing_probe = dict(
+            verified_probe,
+            blocked_code="CLI_IDENTITY_MISSING",
+            cli_evidence={
+                "recognized": True,
+                "cli": "grok",
+                "identity": {"pid": 501, "start": "grok-start", "tty": "ttys008"},
+                "activity": "unknown",
+                "source": "grok_pid",
+                "reason": "grok has no single recoverable foreground chat session",
+                "blocked_code": "CLI_IDENTITY_MISSING",
+            },
+            cli_sessions=[],
+        )
+        missing_diag = ClosingBackend.diagnostic(row, missing_probe)
+        self.assertTrue(missing_diag["cli"]["recognized"])
+        self.assertEqual(missing_diag["cli"]["name"], "grok")
+        self.assertEqual(missing_diag["cli"]["identity_source"], "grok_pid")
+        self.assertEqual(
+            missing_diag["cli"]["activity"]["reason"],
+            "grok has no single recoverable foreground chat session",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

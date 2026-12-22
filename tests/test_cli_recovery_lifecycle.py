@@ -1019,6 +1019,280 @@ class CliRecoveryLifecycleTests(unittest.TestCase):
                 },
             )
 
+    def test_grok_lock_disambiguates_and_multiple_root_sessions_stay_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            project_dir = Path(tmp) / ".grok" / "sessions" / "%2Ftmp%2Fgrok-work"
+            main_dir = project_dir / CHAT
+            other_dir = project_dir / OTHER_CHAT
+            sub_dir = main_dir / "subagents" / OTHER_CHAT
+            main_dir.mkdir(parents=True)
+            other_dir.mkdir(parents=True)
+            sub_dir.mkdir(parents=True)
+            main_lock = main_dir / "session.lock"
+            main_updates = main_dir / "updates.jsonl"
+            other_updates = other_dir / "updates.jsonl"
+            other_lock = other_dir / "session.lock"
+            sub_updates = sub_dir / "updates.jsonl"
+            main_lock.write_text("", encoding="utf-8")
+            main_updates.write_text('{"method":"session/update"}\n', encoding="utf-8")
+            other_updates.write_text('{"method":"session/update"}\n', encoding="utf-8")
+            other_lock.write_text("", encoding="utf-8")
+            sub_updates.write_text('{"method":"session/update"}\n', encoding="utf-8")
+
+            class LockOverStreamRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{main_lock}\nn{main_updates}\nn{other_updates}\nn{sub_updates}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe = CliRecoveryAdapter(home=tmp, runner=LockOverStreamRunner(executable="grok")).observe(
+                "s1", cli="grok", pid=PID, process_start=START
+            ).as_probe()
+            self.assertIsNone(probe.get("blocked_code"))
+            self.assertEqual(len(probe["cli_sessions"]), 1)
+            self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+            self.assertEqual(probe["cli_sessions"][0]["identity_status"], "verified")
+            self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "saved")
+
+            class DualLockRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{main_lock}\nn{other_lock}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe_locks = CliRecoveryAdapter(home=tmp, runner=DualLockRunner(executable="grok")).observe(
+                "s1", cli="grok", pid=PID, process_start=START
+            ).as_probe()
+            self.assertEqual(probe_locks["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+            self.assertEqual(probe_locks["cli_sessions"], [])
+
+            class DualStreamRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "-Fn" in argv:
+                        return f"p{PID}\nn{main_updates}\nn{other_updates}\n".encode()
+                    return super().__call__(argv, **kwargs)
+
+            probe_streams = CliRecoveryAdapter(home=tmp, runner=DualStreamRunner(executable="grok")).observe(
+                "s1", cli="grok", pid=PID, process_start=START
+            ).as_probe()
+            self.assertEqual(probe_streams["blocked_code"], "CLI_IDENTITY_AMBIGUOUS")
+            self.assertEqual(probe_streams["cli_sessions"], [])
+
+            # Marking the second session as a subagent in summary.json lets the root session resolve cleanly.
+            (other_dir / "summary.json").write_text(
+                json.dumps({"isSubagent": True}), encoding="utf-8"
+            )
+            probe_sub_filtered = CliRecoveryAdapter(home=tmp, runner=DualStreamRunner(executable="grok")).observe(
+                "s1", cli="grok", pid=PID, process_start=START
+            ).as_probe()
+            self.assertIsNone(probe_sub_filtered.get("blocked_code"))
+            self.assertEqual(probe_sub_filtered["cli_sessions"][0]["chat_uuid"], CHAT)
+
+    def test_grok_open_lock_without_transcript_has_empty_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / ".grok" / "sessions" / "%2Ftmp%2Fgrok-empty" / CHAT
+            session_dir.mkdir(parents=True)
+            lock_path = session_dir / "session.lock"
+            lock_path.write_text("", encoding="utf-8")
+
+            probe = CliRecoveryAdapter(
+                home=tmp, runner=ProcessEvidenceRunner(opened=str(lock_path), executable="grok")
+            ).observe("s1", cli="grok", pid=PID, process_start=START).as_probe()
+
+        self.assertIsNone(probe.get("blocked_code"))
+        self.assertEqual(probe["cli_sessions"][0]["chat_uuid"], CHAT)
+        self.assertEqual(probe["cli_sessions"][0]["persistence_status"], "empty")
+
+    def test_grok_exit_session_signals_verified_and_refuses_startup_only(self):
+        updates_path = f"/Users/example/.grok/sessions/%2Ftmp%2Fwork/{CHAT}/updates.jsonl"
+        adapter = CliRecoveryAdapter(
+            runner=ProcessEvidenceRunner(opened=updates_path, executable="grok")
+        )
+        adapter.register(
+            "s1",
+            cli="grok",
+            pid=PID,
+            process_start=START,
+            chat_uuid=CHAT,
+        )
+        probe = adapter.observe("s1", process_start=START).as_probe()
+        probe["state"] = "busy"
+
+        with (
+            mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+            mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+            mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+            mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as kill,
+        ):
+            result = adapter.exit_session({"session_id": "s1"}, probe, force=True)
+
+        self.assertEqual(result["cli_exit_status"], "exited")
+        self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+
+        startup_adapter = CliRecoveryAdapter(
+            runner=ProcessEvidenceRunner(executable="grok", command=f"grok --resume {CHAT}")
+        )
+        startup_probe = startup_adapter.observe(
+            "s2", cli="grok", pid=PID, process_start=START
+        ).as_probe()
+        startup_probe["state"] = "busy"
+        with mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as startup_kill:
+            with self.assertRaises(RuntimeError):
+                startup_adapter.exit_session({"session_id": "s2"}, startup_probe, force=True)
+        startup_kill.assert_not_called()
+
+    def test_grok_close_service_end_to_end_persists_receipt_and_fails_closed(self):
+        class NativeSession:
+            def __init__(self, owner):
+                self.owner = owner
+
+            async def async_close(self, *, force=False):
+                self.owner.closed.append(("session", "s1", force))
+                self.owner.rows.clear()
+
+        class FakeIterm:
+            def __init__(self):
+                self.native = NativeSession(self)
+                self.rows = [
+                    {
+                        "session_id": "s1",
+                        "window_id": "w1",
+                        "tab_id": "t1",
+                        "name": "comet",
+                        "target": {"session_id": "s1", "session_epoch": "e1", "broker_epoch": "b1"},
+                        "_session": self.native,
+                    }
+                ]
+                self.closed = []
+
+            async def list_sessions(self):
+                return [dict(item) for item in self.rows]
+
+        shell_start = "Mon Oct 20 09:59:00 2026"
+        process_snapshot = {
+            "available": True,
+            "identity": {"pid": 100, "start": shell_start, "tty": "ttys009"},
+            "tty": "ttys009",
+            "active_jobs": [
+                {
+                    "pid": PID,
+                    "ppid": 100,
+                    "executable": "grok",
+                    "foreground": True,
+                    "identity": {"pid": PID, "start": START, "tty": "ttys009"},
+                }
+            ],
+            "stopped_jobs": [],
+        }
+
+        class FakeProcessProvider:
+            def __init__(self):
+                self.exited = False
+
+            def __call__(self, _row):
+                if self.exited:
+                    return {
+                        "available": True,
+                        "identity": {"pid": 100, "start": shell_start, "tty": "ttys009"},
+                        "tty": "ttys009",
+                        "active_jobs": [],
+                        "stopped_jobs": [],
+                    }
+                return dict(process_snapshot)
+
+            def verify_interrupt(self, identity, row=None, probe=None):
+                self.exited = True
+                return {"verified": True, "complete": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            session_dir = Path(tmp) / ".grok" / "sessions" / "%2Ftmp%2Fgrok-e2e" / CHAT
+            session_dir.mkdir(parents=True)
+            updates_path = session_dir / "updates.jsonl"
+            updates_path.write_text('{"method":"session/update"}\n', encoding="utf-8")
+
+            class ScopedGrokRunner(ProcessEvidenceRunner):
+                def __call__(self, argv, **kwargs):
+                    if "pid=,lstart=,state=" in argv:
+                        target_pid = int(argv[argv.index("-p") + 1])
+                        if target_pid == 100:
+                            return f"100 {shell_start} S".encode()
+                    return super().__call__(argv, **kwargs)
+
+            iterm = FakeIterm()
+            adapter = CliRecoveryAdapter(
+                home=tmp,
+                runner=ScopedGrokRunner(
+                    opened=str(updates_path),
+                    executable="grok",
+                    command="grok -m grok-4.6 --effort high --yolo",
+                ),
+            )
+            fake_process = FakeProcessProvider()
+            backend = ClosingBackend(
+                iterm,
+                prompt_reader=lambda _row: (
+                    {
+                        "available": True,
+                        "state": "EDITING",
+                        "command_range": ({"x": 0, "y": 0}, {"x": 0, "y": 0}),
+                    }
+                    if fake_process.exited
+                    else {"available": False, "state": "unknown"}
+                ),
+                process_provider=fake_process,
+                cli_adapter=adapter,
+            )
+            store = RecoveryStore(Path(tmp) / "recovery")
+            with (
+                mock.patch("goals_iterm_mcp.cli_recovery._self_and_ancestors", return_value=frozenset()),
+                mock.patch("goals_iterm_mcp.cli_recovery._wait_process_scope_exit", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery._process_scope_exit_verified", return_value=True),
+                mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as kill,
+            ):
+                result = asyncio.run(
+                    CloseService(backend, store=store).run("session", session_id="s1", force=True)
+                )
+
+            self.assertEqual(result["status"], "closed")
+            self.assertEqual(kill.call_args.args, (PID, signal.SIGINT))
+            self.assertEqual(len(result["closed_sessions"]), 1)
+            chat_rec = result["closed_sessions"][0]["cli_sessions"][0]
+            self.assertEqual(chat_rec["cli"], "grok")
+            self.assertEqual(chat_rec["chat_uuid"], CHAT)
+            self.assertEqual(
+                chat_rec["resume"],
+                {"executable": "grok", "argv": ["--resume", CHAT]},
+            )
+            receipt_path = Path(result["recovery_record_path"])
+            self.assertTrue(receipt_path.is_file())
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertEqual(receipt["sessions"][0]["cli_sessions"][0]["chat_uuid"], CHAT)
+
+            # Non-chat grok agent stdio must fail closed even with force=True.
+            acp_iterm = FakeIterm()
+            acp_adapter = CliRecoveryAdapter(
+                home=tmp,
+                runner=ProcessEvidenceRunner(
+                    opened=str(updates_path),
+                    executable="grok",
+                    command="grok agent stdio",
+                ),
+            )
+            acp_backend = ClosingBackend(
+                acp_iterm,
+                prompt_reader=lambda _row: {"available": False, "state": "unknown"},
+                process_provider=lambda _row: dict(process_snapshot),
+                cli_adapter=acp_adapter,
+            )
+            with mock.patch("goals_iterm_mcp.cli_recovery.os.kill") as acp_kill:
+                refused = asyncio.run(
+                    CloseService(acp_backend, store=store).run("session", session_id="s1", force=True)
+                )
+            self.assertEqual(refused["status"], "refused")
+            self.assertEqual(refused["code"], "CLI_IDENTITY_MISSING")
+            acp_kill.assert_not_called()
+            self.assertEqual(acp_iterm.closed, [])
+
 
 if __name__ == "__main__":
     unittest.main()
